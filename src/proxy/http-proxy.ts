@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { existsSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -34,6 +35,7 @@ export interface LeashProxyOptions {
     engine: PolicyEngine;
     signer: PaymentSigner;
     killFilePath: string;
+    authToken?: string;
     maxBodyBytes?: number;
     upstreamTimeoutMs?: number;
     onApproval?: (req: ApprovalRequest) => Promise<boolean>;
@@ -67,6 +69,7 @@ const STRIP_REQUEST_HEADERS = new Set([
     "content-length",
     "payment-signature",
     "x-payment",
+    "x-leash-token",
 ]);
 
 export const STRIP_RESPONSE_HEADERS = new Set([
@@ -81,6 +84,30 @@ export const STRIP_RESPONSE_HEADERS = new Set([
     "content-length",
     "content-encoding",
 ]);
+
+const LOOPBACK_HOST_HEADER_RE = /^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/i;
+
+function isLoopbackHostHeader(hostHeader: string | undefined): boolean {
+    return typeof hostHeader === "string" && LOOPBACK_HOST_HEADER_RE.test(hostHeader.trim());
+}
+
+function hasDisallowedBrowserHeaders(headers: IncomingMessage["headers"]): string | null {
+    if (headers.origin !== undefined) {
+        return "Browser cross-origin requests (Origin header) are forbidden";
+    }
+    const fetchSite = typeof headers["sec-fetch-site"] === "string" ? headers["sec-fetch-site"].toLowerCase() : "";
+    if (fetchSite && fetchSite !== "none") {
+        return `Disallowed Sec-Fetch-Site header "${fetchSite}"`;
+    }
+    return null;
+}
+
+function tokensMatch(expected: string, provided: string): boolean {
+    const a = Buffer.from(expected, "utf8");
+    const b = Buffer.from(provided, "utf8");
+    if (a.length !== b.length) return false;
+    return timingSafeEqual(a, b);
+}
 
 function isPrivateOrReservedIp(ip: string): boolean {
     const lower = ip.toLowerCase();
@@ -126,6 +153,9 @@ function extractTargetUrl(reqUrl: string | undefined, prefix = PROXY_PREFIX): st
 }
 
 export async function validateOutboundUrl(rawUrl: string, policy: LeashPolicy): Promise<{ ok: true; url: URL } | { ok: false; reason: string }> {
+    if (/[\u0000-\u001f\u007f]/.test(rawUrl)) {
+        return { ok: false, reason: "Control characters in target URL are forbidden" };
+    }
     let parsed: URL;
     try {
         parsed = new URL(rawUrl);
@@ -252,14 +282,48 @@ export async function startLeashProxy(options: LeashProxyOptions): Promise<Runni
 
     const server = createServer(async (req, res) => {
         try {
+            if (!isLoopbackHostHeader(req.headers.host)) {
+                sendJson(res, 403, {
+                    error: "x402_invalid_host",
+                    reason: "Non-loopback Host header rejected",
+                });
+                return;
+            }
+
+            const browserErr = hasDisallowedBrowserHeaders(req.headers);
+            if (browserErr) {
+                sendJson(res, 403, {
+                    error: "x402_browser_origin_blocked",
+                    reason: browserErr,
+                });
+                return;
+            }
+
+            const providedToken =
+                typeof req.headers["x-leash-token"] === "string" ? req.headers["x-leash-token"].trim() : "";
+            const isAuthorized = !options.authToken || tokensMatch(options.authToken, providedToken);
+
             if (req.url === "/health" && req.method === "GET") {
+                if (!isAuthorized) {
+                    sendJson(res, 200, { ok: true, authRequired: true });
+                    return;
+                }
                 const stats = options.engine.getStats();
                 sendJson(res, 200, {
                     ok: true,
+                    authRequired: Boolean(options.authToken),
                     address: options.signer.address,
                     killActive: stats.killActive,
                     sessionSpentUsdc: atomicToUsdc(stats.sessionSpentAtomic),
                     reservedUsdc: atomicToUsdc(stats.reservedAtomic),
+                });
+                return;
+            }
+
+            if (!isAuthorized) {
+                sendJson(res, 401, {
+                    error: "x402_unauthorized",
+                    reason: "Missing or invalid X-Leash-Token header",
                 });
                 return;
             }
@@ -303,6 +367,7 @@ export async function startLeashProxy(options: LeashProxyOptions): Promise<Runni
 
             const method = (req.method ?? "GET").toUpperCase();
             const requestBody = body ? new Uint8Array(body) : undefined;
+            check.url.hash = "";
             const normalizedUrl = check.url.toString();
 
             let initialRes: Response;

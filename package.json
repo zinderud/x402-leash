@@ -19,7 +19,8 @@
     "build": "tsup",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "prepublishOnly": "npm run typecheck && npm run build && npm test"
   },
   "keywords": [
     "x402",
@@ -30,9 +31,18 @@
     "usdc",
     "base"
   ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zinderud/x402-leash.git"
+  },
+  "homepage": "https://github.com/zinderud/x402-leash#readme",
+  "bugs": {
+    "url": "https://github.com/zinderud/x402-leash/issues"
+  },
   "dependencies": {
     "@x402/core": "^2.34.0",
     "@x402/evm": "^2.34.0",
+    "commander": "^15.1.0",
     "viem": "^2.58.13",
     "zod": "^4.6.7"
   },

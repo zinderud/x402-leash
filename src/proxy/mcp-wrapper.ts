@@ -1,10 +1,10 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
 import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import type { DenialCode, PaymentRequiredLike, PaymentReservation } from "../policy/engine.js";
-import { atomicToUsdc } from "../utils/paths.js";
+import { atomicToUsdc, resolveLeashPaths } from "../utils/paths.js";
 import {
     buildForwardHeaders,
     parsePaymentRequiredHeader,
@@ -20,7 +20,7 @@ const PAYABLE_MCP_METHODS = new Set(["tools/call", "resources/read", "prompts/ge
 const MCP_PAYMENT_META_KEY = "x402/payment";
 const MCP_RECEIPT_META_KEY = "x402/payment-response";
 const MAX_CHALLENGE_TEXT_BYTES = 64 * 1024;
-const FORBIDDEN_CLI_HEADERS = new Set(["payment-signature", "x-payment", "host", "content-length"]);
+const FORBIDDEN_CLI_HEADERS = new Set(["payment-signature", "x-payment", "x-leash-token", "host", "content-length"]);
 
 export interface ResolvedMcpProxyOptions extends LeashProxyOptions {
     maxBodyBytes: number;
@@ -30,6 +30,8 @@ export interface ResolvedMcpProxyOptions extends LeashProxyOptions {
 export interface McpStdioBridgeOptions {
     remoteUrl: string;
     proxyBaseUrl?: string;
+    authToken?: string;
+    tokenFile?: string;
     extraHeaders?: Record<string, string>;
     input?: NodeJS.ReadableStream;
     output?: NodeJS.WritableStream;
@@ -260,7 +262,12 @@ async function authorizePayment(
     | { ok: true; reservation: PaymentReservation; amountUsdc: string }
     | { ok: false; code: DenialCode | "APPROVAL_REQUIRED" | "REJECTED_BY_USER"; reason: string }
 > {
-    const decision = await options.engine.evaluateAndReserve(policyTargetUrl, paymentRequired);
+    const decision = await options.engine.evaluateAndReserve(
+        policyTargetUrl,
+        paymentRequired,
+        Date.now(),
+        true,
+    );
     if (!decision.allowed) {
         options.onEvent?.({
             type: "denied",
@@ -643,6 +650,19 @@ export function parseCliHeaders(rawHeaders: string[]): Record<string, string> {
     return out;
 }
 
+function resolveBridgeToken(options: McpStdioBridgeOptions, isLoopback: boolean): string | null {
+    if (options.authToken) return options.authToken.trim();
+    if (!isLoopback) return null;
+    const envToken = process.env.X402_LEASH_TOKEN;
+    if (envToken) return envToken.trim();
+    const filePath = options.tokenFile ?? resolveLeashPaths().tokenFile;
+    if (existsSync(filePath)) {
+        const content = readFileSync(filePath, "utf8").trim();
+        return content || null;
+    }
+    return null;
+}
+
 /** Claude Desktop / Cursor gibi stdio MCP istemcilerini çalışan yerel x402-leash daemon'una bağlar. */
 export async function runMcpStdioBridge(options: McpStdioBridgeOptions): Promise<void> {
     const proxyBase = new URL(options.proxyBaseUrl ?? "http://127.0.0.1:4020");
@@ -697,6 +717,8 @@ export async function runMcpStdioBridge(options: McpStdioBridgeOptions): Promise
         };
         if (sessionId) headers["mcp-session-id"] = sessionId;
         if (protocolVersion) headers["mcp-protocol-version"] = protocolVersion;
+        const token = resolveBridgeToken(options, isLoopback);
+        if (token) headers["x-leash-token"] = token;
 
         let res: Response;
         try {
@@ -768,9 +790,14 @@ export async function runMcpStdioBridge(options: McpStdioBridgeOptions): Promise
 
     if (sessionId) {
         try {
+            const token = resolveBridgeToken(options, isLoopback);
             await fetch(endpoint, {
                 method: "DELETE",
-                headers: { ...(options.extraHeaders ?? {}), "mcp-session-id": sessionId },
+                headers: {
+                    ...(options.extraHeaders ?? {}),
+                    ...(token ? { "x-leash-token": token } : {}),
+                    "mcp-session-id": sessionId,
+                },
                 signal: AbortSignal.timeout(3000),
             });
         } catch {

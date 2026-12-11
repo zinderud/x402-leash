@@ -29,6 +29,7 @@ export const PolicySchema = z
         allowedNetworks: z.array(caip2Network).min(1).default([BASE_SEPOLIA]),
         allowedAssets: z.record(caip2Network, z.array(evmAddress).min(1)).default(DEFAULT_ALLOWED_ASSETS),
         allowLocalhost: z.boolean().default(false),
+        maxTimeoutSeconds: z.number().int().min(5).max(3600).default(300),
     })
     .refine(
         (p) => usdcToAtomic(p.maxPerRequestUsdc) <= usdcToAtomic(p.maxPerSessionUsdc),

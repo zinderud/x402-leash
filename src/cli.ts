@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -120,6 +121,7 @@ program
     .option("--max-day <usdc>", "Override maxPerDayUsdc")
     .option("--ask-above <usdc>", "Prompt [y/N] in terminal above this USDC amount")
     .option("--allow-localhost", "Allow plain HTTP calls to localhost / 127.0.0.1 (testing only)")
+    .option("--no-auth", "Disable X-Leash-Token check on 127.0.0.1 (not recommended)")
     .action(
         async (opts: {
             port: string;
@@ -130,6 +132,7 @@ program
             maxDay?: string;
             askAbove?: string;
             allowLocalhost?: boolean;
+            auth: boolean;
         }) => {
             const paths = resolveLeashPaths();
             const basePolicy = loadPolicy(opts.policy ?? paths.policyFile);
@@ -158,6 +161,8 @@ program
             const engine = new PolicyEngine(merged, ledger, paths.killFile);
             const signer = createX402Signer(privateKey, merged);
 
+            const authToken = opts.auth ? randomBytes(32).toString("hex") : undefined;
+
             const running = await startLeashProxy({
                 host: "127.0.0.1",
                 port,
@@ -165,6 +170,7 @@ program
                 engine,
                 signer,
                 killFilePath: paths.killFile,
+                authToken,
                 onApproval: process.stdin.isTTY
                     ? (req) =>
                         confirmAction(
@@ -175,6 +181,15 @@ program
                     : undefined,
                 onEvent: logEvent,
             });
+
+            if (authToken) {
+                mkdirSync(dirname(paths.tokenFile), { recursive: true, mode: 0o700 });
+                writeFileSync(paths.tokenFile, `${authToken}\n`, { encoding: "utf8", mode: 0o600 });
+                console.error(`Auth token file: ${paths.tokenFile} (header: X-Leash-Token; auto-loaded by "mcp")`);
+            } else {
+                if (existsSync(paths.tokenFile)) unlinkSync(paths.tokenFile);
+                console.error("WARNING: Local X-Leash-Token auth is DISABLED (--no-auth).");
+            }
 
             console.error(`x402-leash listening on ${running.url}/proxy/<target-url>`);
             console.error(`MCP endpoint:    ${running.url}/mcp/<target-mcp-url>`);
@@ -195,6 +210,15 @@ program
             const shutdown = async () => {
                 console.error("\nShutting down x402-leash...");
                 await running.close();
+                if (authToken && existsSync(paths.tokenFile)) {
+                    try {
+                        if (readFileSync(paths.tokenFile, "utf8").trim() === authToken) {
+                            unlinkSync(paths.tokenFile);
+                        }
+                    } catch {
+                        // Kapanış temizliği hata verirse sessizce çık
+                    }
+                }
                 process.exit(0);
             };
             process.once("SIGINT", shutdown);

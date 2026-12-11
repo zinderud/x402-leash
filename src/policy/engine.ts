@@ -13,8 +13,15 @@ export interface PaymentRequirementLike {
     extra?: Record<string, unknown>;
 }
 
+export interface PaymentResourceLike {
+    url?: string;
+    description?: string;
+    mimeType?: string;
+}
+
 export interface PaymentRequiredLike {
     x402Version: number;
+    resource?: PaymentResourceLike;
     accepts: PaymentRequirementLike[];
 }
 
@@ -23,6 +30,7 @@ export type DenialCode =
     | "INVALID_OR_INSECURE_URL"
     | "DOMAIN_NOT_ALLOWED"
     | "UNSUPPORTED_X402_VERSION"
+    | "RESOURCE_MISMATCH"
     | "NO_ACCEPTABLE_REQUIREMENT"
     | "EXCEEDS_PER_REQUEST_CAP"
     | "EXCEEDS_SESSION_CAP"
@@ -127,6 +135,7 @@ export class PolicyEngine {
         targetUrl: string,
         paymentRequired: PaymentRequiredLike,
         nowMs = Date.now(),
+        isMcp = false,
     ): Promise<PolicyDecision> {
         return this.mutex.runExclusive(() => {
             const deny = (
@@ -180,6 +189,34 @@ export class PolicyEngine {
                 return deny("UNSUPPORTED_X402_VERSION", "Only x402 v2 with non-empty accepts[] is supported", hostname);
             }
 
+            if (paymentRequired.resource?.url !== undefined) {
+                const rawResUrl = paymentRequired.resource.url;
+                if (typeof rawResUrl !== "string" || rawResUrl.trim().length === 0) {
+                    return deny("RESOURCE_MISMATCH", "Malformed payment resource.url", hostname);
+                }
+                let parsedResUrl: URL;
+                try {
+                    parsedResUrl = new URL(rawResUrl);
+                } catch {
+                    return deny("RESOURCE_MISMATCH", `Invalid payment resource.url "${rawResUrl}"`, hostname);
+                }
+                if (parsedResUrl.protocol === "http:" || parsedResUrl.protocol === "https:") {
+                    if (parsedResUrl.origin !== parsedUrl.origin) {
+                        return deny(
+                            "RESOURCE_MISMATCH",
+                            `Challenge resource origin "${parsedResUrl.origin}" does not match target origin "${parsedUrl.origin}"`,
+                            hostname,
+                        );
+                    }
+                } else if (!(isMcp && parsedResUrl.protocol === "mcp:")) {
+                    return deny(
+                        "RESOURCE_MISMATCH",
+                        `Disallowed payment resource.url scheme "${parsedResUrl.protocol}"`,
+                        hostname,
+                    );
+                }
+            }
+
             const candidates: Array<{ req: PaymentRequirementLike; amount: bigint }> = [];
             const rejectReasons: string[] = [];
 
@@ -205,6 +242,19 @@ export class PolicyEngine {
                 if (amount === null) {
                     rejectReasons.push(`invalid atomic amount "${String(req.amount)}"`);
                     continue;
+                }
+                if (req.maxTimeoutSeconds !== undefined) {
+                    if (
+                        typeof req.maxTimeoutSeconds !== "number" ||
+                        !Number.isFinite(req.maxTimeoutSeconds) ||
+                        req.maxTimeoutSeconds <= 0 ||
+                        req.maxTimeoutSeconds > this.policy.maxTimeoutSeconds
+                    ) {
+                        rejectReasons.push(
+                            `maxTimeoutSeconds "${String(req.maxTimeoutSeconds)}" outside 1..${this.policy.maxTimeoutSeconds}`,
+                        );
+                        continue;
+                    }
                 }
                 candidates.push({ req, amount });
             }
