@@ -1,0 +1,45 @@
+{
+  "name": "x402-leash",
+  "version": "0.1.0",
+  "description": "Local process-isolated CLI proxy with spending caps and kill-switch for x402 AI agent payments",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "x402-leash": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "keywords": [
+    "x402",
+    "mcp",
+    "ai-agents",
+    "security",
+    "proxy",
+    "usdc",
+    "base"
+  ],
+  "dependencies": {
+    "@x402/core": "^2.34.0",
+    "@x402/evm": "^2.34.0",
+    "viem": "^2.58.13",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "tsup": "^9.0.0",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}
