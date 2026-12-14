@@ -72,24 +72,35 @@ Supports official x402 v2 MCP JSON-RPC `structuredContent` challenges, `content[
 | --- | --- | --- |
 | `maxPerRequestUsdc` | `"0.05"` | Max USDC per single payment (mirrored to `@x402/core` `spendControls`). |
 | `maxPerSessionUsdc` | `"0.50"` | Max cumulative USDC for the current proxy process. |
-| `maxPerDayUsdc` | `"2.00"` | Rolling 24-hour USDC cap backed by `ledger.jsonl`. |
+| `maxPerDayUsdc` | `"2.00"` | Rolling 24-hour USDC cap backed by hash-chained `ledger.jsonl`. |
 | `askAboveUsdc` | (unset) | Require terminal `[y/N]` confirmation above this amount (fails closed if non-TTY). |
+| `approvalTimeoutSeconds` | `60` | Auto-deny interactive approval prompts after this many seconds (`5..600`). |
 | `maxTimeoutSeconds` | `300` | Reject payment authorizations valid longer than this window (`5..3600`). |
+| `maxPaymentsPerMinute` | (unset) | Optional payment rate limit per rolling 60 seconds (`1..1000`). |
+| `loopDetection` | (unset) | Detect repeated payments to the same URL (`{ maxRepeats, windowSeconds, autoKill }`). |
+| `perDomainCaps` | `{}` | Optional per-domain `{ maxPerRequestUsdc?, maxPerDayUsdc? }` overrides (supports `*.example.com`). |
+| `perPayeeCaps` | `{}` | Optional per-payee EVM address `{ maxPerRequestUsdc?, maxPerDayUsdc? }` overrides. |
 | `allowedDomains` | `[]` | Exact hosts or `*.example.com` wildcards. Empty = block everything. |
 | `allowedPayees` | `[]` | Optional EVM recipient address allowlist. Empty = any payee on allowed domains. |
-| `allowedNetworks` | `["eip155:84532"]` | CAIP-2 EVM networks (`eip155:84532` Base Sepolia, `eip155:8453` Base Mainnet). |
+| `allowedNetworks` | `["eip155:84532"]` | Supported CAIP-2 EVM networks (`eip155:84532` Base Sepolia, `eip155:8453` Base Mainnet). |
 | `allowedAssets` | Base USDC | Map of CAIP-2 network to allowed ERC-20 contract addresses. |
-| `allowLocalhost` | `false` | Allow plain `http://localhost` / `127.0.0.1` targets for local testing. |
+| `allowLocalhost` | `false` | Allow `localhost` / `127.0.0.1` / `[::1]` targets (HTTP or HTTPS) for local testing only. |
+| `notifyWebhookUrl` | (unset) | Optional HTTPS (or localhost) webhook URL receiving payment/block event JSON payloads. |
+| `notifyDesktop` | `false` | Emit local OS desktop notifications (macOS / Linux) on proxy events. |
 
 ## Commands
 
-- `x402-leash init [--import] [--network base-sepolia|base] [--force]`
-- `x402-leash start [-p 4020] [--policy file] [--allow domains] [--max-req usdc] [--max-session usdc] [--max-day usdc] [--ask-above usdc] [--allow-localhost] [--no-auth]`
+- `x402-leash init [--import] [--network base-sepolia|base] [--keychain] [--force]`
+- `x402-leash start [-p 4020] [--policy file] [--allow domains] [--max-req usdc] [--max-session usdc] [--max-day usdc] [--ask-above usdc] [--approval-timeout sec] [--max-rpm n] [--webhook url] [--notify] [--watch-policy] [--keychain] [--allow-localhost] [--no-auth]`
 - `x402-leash mcp --url <remote-mcp-url> [--proxy http://127.0.0.1:4020] [-H "Name: Value"]`
 - `x402-leash kill [reason...]` / `x402-leash resume`
-- `x402-leash status`
-- `x402-leash ledger [--today] [--csv] [-n 50]`
+- `x402-leash status [--json]`
+- `x402-leash balance [--json]`
+- `x402-leash doctor [--rpc] [--json]`
+- `x402-leash ledger [--today] [--csv] [--verify] [--rotate] [-n 50]`
 - `x402-leash demo`
+
+Send `SIGHUP` (`kill -HUP <pid>`) or pass `--watch-policy` to hot-reload `policy.json` without restarting the proxy.
 
 Override the state directory via `X402_LEASH_HOME`. Override RPC endpoints (if needed) via `BASE_RPC_URL` and `BASE_SEPOLIA_RPC_URL`.
 

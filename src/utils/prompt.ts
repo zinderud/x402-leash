@@ -52,17 +52,52 @@ export async function readSecret(label: string): Promise<string> {
     });
 }
 
+export const DEFAULT_APPROVAL_TIMEOUT_MS = 60_000;
+
+export interface ConfirmOptions {
+    timeoutMs?: number;
+    input?: NodeJS.ReadableStream;
+    output?: NodeJS.WritableStream;
+    forceInteractive?: boolean;
+}
+
 let promptQueue: Promise<unknown> = Promise.resolve();
 
-/** Eşzamanlı onay isteklerini sıraya koyar; Enter veya bilinmeyen yanıtta false döner. */
-export function confirmAction(question: string): Promise<boolean> {
+/**
+ * Eşzamanlı onay isteklerini sıraya koyar; Enter, bilinmeyen yanıt veya zaman aşımında false (fail-closed) döner.
+ */
+export function confirmAction(question: string, options: number | ConfirmOptions = {}): Promise<boolean> {
+    const opts: ConfirmOptions = typeof options === "number" ? { timeoutMs: options } : options;
+    const timeoutMs = opts.timeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS;
+    const input = opts.input ?? process.stdin;
+    const output = opts.output ?? process.stderr;
+    const interactive = opts.forceInteractive ?? Boolean((input as NodeJS.ReadStream).isTTY);
+
     const run = async (): Promise<boolean> => {
-        if (!process.stdin.isTTY) return false;
-        const rl = createInterface({ input: process.stdin, output: process.stderr });
+        if (!interactive) return false;
+        const rl = createInterface({ input, output });
+        const ac = new AbortController();
+        const timer =
+            timeoutMs > 0
+                ? setTimeout(() => {
+                      ac.abort();
+                  }, timeoutMs)
+                : undefined;
+        timer?.unref?.();
+
         try {
-            const answer = (await rl.question(`${question} [y/N]: `)).trim().toLowerCase();
+            const timeoutHint = timeoutMs > 0 ? ` (${Math.ceil(timeoutMs / 1000)}s)` : "";
+            const answer = (await rl.question(`${question} [y/N]${timeoutHint}: `, { signal: ac.signal }))
+                .trim()
+                .toLowerCase();
             return answer === "y" || answer === "yes";
+        } catch {
+            if (ac.signal.aborted) {
+                output.write("\n[x402-leash] Approval prompt timed out — denied.\n");
+            }
+            return false;
         } finally {
+            if (timer) clearTimeout(timer);
             rl.close();
         }
     };

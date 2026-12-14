@@ -1,9 +1,22 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+    existsSync,
+    mkdirSync,
+    mkdtempSync,
+    readFileSync,
+    rmSync,
+    unlinkSync,
+    watch,
+    writeFileSync,
+    type FSWatcher,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Command } from "commander";
 import { generatePrivateKey } from "viem/accounts";
+import pkg from "../package.json" with { type: "json" };
+import { fetchWalletBalances, probeRunningDaemon, runDoctor } from "./cli/diagnostics.js";
+import { loadPassphraseFromKeychain, savePassphraseToKeychain } from "./keystore/keychain.js";
 import { saveEncryptedKeystore, unlockKeystore, type EncryptedKeystore } from "./keystore/vault.js";
 import { LedgerStore } from "./ledger/store.js";
 import { startMockX402Server } from "./mock/test-server.js";
@@ -12,6 +25,9 @@ import { BASE_MAINNET, BASE_SEPOLIA, PolicySchema, type LeashPolicy } from "./po
 import { startLeashProxy, type ProxyEvent } from "./proxy/http-proxy.js";
 import { parseCliHeaders, runMcpStdioBridge } from "./proxy/mcp-wrapper.js";
 import { createX402Signer } from "./proxy/signer.js";
+import { formatCsvRow } from "./utils/csv.js";
+import { acquireDaemonLock } from "./utils/lock.js";
+import { createEventNotifier } from "./utils/notify.js";
 import { atomicToUsdc, resolveLeashPaths } from "./utils/paths.js";
 import { confirmAction, readSecret } from "./utils/prompt.js";
 
@@ -21,19 +37,57 @@ function loadPolicy(filePath: string): LeashPolicy {
     return PolicySchema.parse(raw);
 }
 
+interface StartOverrides {
+    allow?: string;
+    maxReq?: string;
+    maxSession?: string;
+    maxDay?: string;
+    askAbove?: string;
+    allowLocalhost?: boolean;
+    maxRpm?: string;
+    approvalTimeout?: string;
+    webhook?: string;
+    notify?: boolean;
+}
+
+function mergePolicyWithCli(basePolicy: LeashPolicy, opts: StartOverrides): LeashPolicy {
+    const maxRpm = opts.maxRpm !== undefined ? Number(opts.maxRpm) : undefined;
+    const approvalTimeout = opts.approvalTimeout !== undefined ? Number(opts.approvalTimeout) : undefined;
+
+    return PolicySchema.parse({
+        ...basePolicy,
+        ...(opts.allow
+            ? {
+                  allowedDomains: opts.allow
+                      .split(",")
+                      .map((d) => d.trim())
+                      .filter(Boolean),
+              }
+            : {}),
+        ...(opts.maxReq ? { maxPerRequestUsdc: opts.maxReq } : {}),
+        ...(opts.maxSession ? { maxPerSessionUsdc: opts.maxSession } : {}),
+        ...(opts.maxDay ? { maxPerDayUsdc: opts.maxDay } : {}),
+        ...(opts.askAbove ? { askAboveUsdc: opts.askAbove } : {}),
+        ...(opts.allowLocalhost !== undefined ? { allowLocalhost: opts.allowLocalhost } : {}),
+        ...(maxRpm !== undefined ? { maxPaymentsPerMinute: maxRpm } : {}),
+        ...(approvalTimeout !== undefined ? { approvalTimeoutSeconds: approvalTimeout } : {}),
+        ...(opts.webhook ? { notifyWebhookUrl: opts.webhook } : {}),
+        ...(opts.notify !== undefined ? { notifyDesktop: opts.notify } : {}),
+    });
+}
+
 function logEvent(event: ProxyEvent): void {
     const ts = new Date().toISOString().slice(11, 19);
     switch (event.type) {
         case "paid":
             console.error(
-                `[${ts}] PAID       $${event.amountUsdc} USDC -> ${event.payTo} (${event.network}) ${event.targetUrl}${event.txHash ? ` tx=${event.txHash.slice(0, 14)}...` : ""
+                `[${ts}] PAID       $${event.amountUsdc} USDC -> ${event.payTo} (${event.network}) ${event.targetUrl}${
+                    event.txHash ? ` tx=${event.txHash.slice(0, 14)}...` : ""
                 }`,
             );
             break;
         case "unconfirmed":
-            console.error(
-                `[${ts}] UNCONFIRMED $${event.amountUsdc} USDC -> ${event.payTo} | ${event.reason}`,
-            );
+            console.error(`[${ts}] UNCONFIRMED $${event.amountUsdc} USDC -> ${event.payTo} | ${event.reason}`);
             break;
         case "denied":
             console.error(`[${ts}] BLOCKED    [${event.code}] ${event.targetUrl} | ${event.reason}`);
@@ -44,7 +98,10 @@ function logEvent(event: ProxyEvent): void {
     }
 }
 
-async function obtainPassphrase(promptLabel: string): Promise<string> {
+async function obtainPassphrase(promptLabel: string, homeDir: string, useKeychain = false): Promise<string> {
+    if (useKeychain) {
+        return loadPassphraseFromKeychain(homeDir);
+    }
     const fromEnv = process.env.X402_LEASH_PASSPHRASE;
     if (fromEnv !== undefined) {
         delete process.env.X402_LEASH_PASSPHRASE;
@@ -58,22 +115,18 @@ const program = new Command();
 program
     .name("x402-leash")
     .description("Process-isolated local CLI proxy with spending caps and kill-switch for x402 payments")
-    .version("0.1.0");
+    .version(pkg.version);
 
 program
     .command("init")
     .description("Create an encrypted local agent wallet and default fail-closed policy.json")
     .option("--import", "Import an existing 0x-prefixed private key instead of generating a new one")
     .option("--network <net>", "Default network: base-sepolia or base", "base-sepolia")
+    .option("--keychain", "Store keystore passphrase in macOS Keychain (macOS only)", false)
     .option("--force", "Overwrite existing keystore.json", false)
-    .action(async (opts: { import?: boolean; network: string; force: boolean }) => {
+    .action(async (opts: { import?: boolean; network: string; keychain: boolean; force: boolean }) => {
         const paths = resolveLeashPaths();
-        const network =
-            opts.network === "base"
-                ? BASE_MAINNET
-                : opts.network === "base-sepolia"
-                    ? BASE_SEPOLIA
-                    : null;
+        const network = opts.network === "base" ? BASE_MAINNET : opts.network === "base-sepolia" ? BASE_SEPOLIA : null;
 
         if (!network) {
             throw new Error(`Invalid --network "${opts.network}". Use "base-sepolia" or "base".`);
@@ -84,7 +137,7 @@ program
             existingKey = await readSecret("Private key (0x...): ");
         }
 
-        const pass1 = await obtainPassphrase("New keystore passphrase (min 10 chars): ");
+        const pass1 = await obtainPassphrase("New keystore passphrase (min 10 chars): ", paths.homeDir, false);
         if (process.stdin.isTTY) {
             const pass2 = await readSecret("Confirm passphrase: ");
             if (pass1 !== pass2) {
@@ -93,6 +146,10 @@ program
         }
 
         const { address, filePath } = saveEncryptedKeystore(paths.keystoreFile, pass1, existingKey, opts.force);
+
+        if (opts.keychain) {
+            savePassphraseToKeychain(paths.homeDir, pass1);
+        }
 
         if (!existsSync(paths.policyFile) || opts.force) {
             const defaultPolicy = PolicySchema.parse({ allowedNetworks: [network] });
@@ -107,7 +164,12 @@ program
         console.log(`Keystore:           ${filePath} (mode 0600)`);
         console.log(`Policy:             ${paths.policyFile}`);
         console.log(`Default network:    ${network}`);
-        console.log("\nNext: add trusted hosts to policy.json (allowedDomains) or pass --allow <domain> when starting.");
+        if (opts.keychain) {
+            console.log(`Keychain:           passphrase saved to macOS Keychain (use "start --keychain")`);
+        }
+        console.log(
+            "\nNext: add trusted hosts to policy.json (allowedDomains) or pass --allow <domain> when starting.",
+        );
     });
 
 program
@@ -120,109 +182,180 @@ program
     .option("--max-session <usdc>", "Override maxPerSessionUsdc")
     .option("--max-day <usdc>", "Override maxPerDayUsdc")
     .option("--ask-above <usdc>", "Prompt [y/N] in terminal above this USDC amount")
+    .option("--approval-timeout <seconds>", "Seconds before interactive approval auto-denies")
+    .option("--max-rpm <count>", "Max payments per minute rate limit")
+    .option("--webhook <url>", "POST payment/block events to an HTTPS (or localhost) webhook URL")
+    .option("--notify", "Send local OS desktop notifications for proxy events")
+    .option("--watch-policy", "Automatically reload policy.json when edited on disk", false)
+    .option("--keychain", "Load keystore passphrase from macOS Keychain (macOS only)", false)
     .option("--allow-localhost", "Allow plain HTTP calls to localhost / 127.0.0.1 (testing only)")
     .option("--no-auth", "Disable X-Leash-Token check on 127.0.0.1 (not recommended)")
     .action(
-        async (opts: {
-            port: string;
-            policy?: string;
-            allow?: string;
-            maxReq?: string;
-            maxSession?: string;
-            maxDay?: string;
-            askAbove?: string;
-            allowLocalhost?: boolean;
-            auth: boolean;
-        }) => {
+        async (
+            opts: StartOverrides & {
+                port: string;
+                policy?: string;
+                watchPolicy: boolean;
+                keychain: boolean;
+                auth: boolean;
+            },
+        ) => {
             const paths = resolveLeashPaths();
-            const basePolicy = loadPolicy(opts.policy ?? paths.policyFile);
-
-            const merged = PolicySchema.parse({
-                ...basePolicy,
-                ...(opts.allow
-                    ? { allowedDomains: opts.allow.split(",").map((d) => d.trim()).filter(Boolean) }
-                    : {}),
-                ...(opts.maxReq ? { maxPerRequestUsdc: opts.maxReq } : {}),
-                ...(opts.maxSession ? { maxPerSessionUsdc: opts.maxSession } : {}),
-                ...(opts.maxDay ? { maxPerDayUsdc: opts.maxDay } : {}),
-                ...(opts.askAbove ? { askAboveUsdc: opts.askAbove } : {}),
-                ...(opts.allowLocalhost !== undefined ? { allowLocalhost: opts.allowLocalhost } : {}),
-            });
+            const policyPath = opts.policy ?? paths.policyFile;
+            let activePolicy = mergePolicyWithCli(loadPolicy(policyPath), opts);
 
             const port = Number(opts.port);
             if (!Number.isInteger(port) || port < 0 || port > 65535) {
                 throw new Error(`Invalid port: "${opts.port}"`);
             }
 
-            const passphrase = await obtainPassphrase("Keystore passphrase: ");
-            const privateKey = unlockKeystore(paths.keystoreFile, passphrase);
+            const lock = acquireDaemonLock(paths.lockFile, { host: "127.0.0.1", port });
 
-            const ledger = new LedgerStore(paths.ledgerFile);
-            const engine = new PolicyEngine(merged, ledger, paths.killFile);
-            const signer = createX402Signer(privateKey, merged);
+            let watcher: FSWatcher | null = null;
+            let reloadTimer: ReturnType<typeof setTimeout> | null = null;
 
-            const authToken = opts.auth ? randomBytes(32).toString("hex") : undefined;
+            try {
+                const passphrase = await obtainPassphrase("Keystore passphrase: ", paths.homeDir, opts.keychain);
+                const privateKey = unlockKeystore(paths.keystoreFile, passphrase);
 
-            const running = await startLeashProxy({
-                host: "127.0.0.1",
-                port,
-                policy: merged,
-                engine,
-                signer,
-                killFilePath: paths.killFile,
-                authToken,
-                onApproval: process.stdin.isTTY
-                    ? (req) =>
-                        confirmAction(
-                            `Approve payment of $${req.amountUsdc} USDC to ${req.payTo} (${req.hostname} / ${req.network}${
-                                req.resourceLabel ? ` / ${req.resourceLabel}` : ""
-                            })?`,
-                        )
-                    : undefined,
-                onEvent: logEvent,
-            });
+                const ledger = new LedgerStore(paths.ledgerFile);
+                const engine = new PolicyEngine(activePolicy, ledger, paths.killFile);
+                const signer = createX402Signer(privateKey, activePolicy);
+                const authToken = opts.auth ? randomBytes(32).toString("hex") : undefined;
 
-            if (authToken) {
-                mkdirSync(dirname(paths.tokenFile), { recursive: true, mode: 0o700 });
-                writeFileSync(paths.tokenFile, `${authToken}\n`, { encoding: "utf8", mode: 0o600 });
-                console.error(`Auth token file: ${paths.tokenFile} (header: X-Leash-Token; auto-loaded by "mcp")`);
-            } else {
-                if (existsSync(paths.tokenFile)) unlinkSync(paths.tokenFile);
-                console.error("WARNING: Local X-Leash-Token auth is DISABLED (--no-auth).");
-            }
+                const notifier = createEventNotifier(() => ({
+                    webhookUrl: activePolicy.notifyWebhookUrl,
+                    desktop: activePolicy.notifyDesktop,
+                    onError: (err) => {
+                        console.error(
+                            `[x402-leash] Notification failed: ${err instanceof Error ? err.message : String(err)}`,
+                        );
+                    },
+                }));
 
-            console.error(`x402-leash listening on ${running.url}/proxy/<target-url>`);
-            console.error(`MCP endpoint:    ${running.url}/mcp/<target-mcp-url>`);
-            console.error(`Signer address:  ${signer.address}`);
-            console.error(`Networks:        ${merged.allowedNetworks.join(", ")}`);
-            console.error(
-                `Caps (USDC):     req=$${merged.maxPerRequestUsdc} | session=$${merged.maxPerSessionUsdc} | 24h=$${merged.maxPerDayUsdc}${merged.askAboveUsdc ? ` | askAbove=$${merged.askAboveUsdc}` : ""
-                }`,
-            );
-            console.error(
-                `Allowed domains: ${merged.allowedDomains.length > 0 ? merged.allowedDomains.join(", ") : "(NONE - fail-closed)"}`,
-            );
-            if (existsSync(paths.killFile)) {
-                console.error(`WARNING:         KILL-SWITCH IS ACTIVE (${paths.killFile}). Run "x402-leash resume" to allow signing.`);
-            }
-            console.error(`Emergency stop:  run "x402-leash kill" in another terminal.\n`);
+                const running = await startLeashProxy({
+                    host: "127.0.0.1",
+                    port,
+                    policy: activePolicy,
+                    engine,
+                    signer,
+                    signerFactory: (nextPolicy) => createX402Signer(privateKey, nextPolicy),
+                    killFilePath: paths.killFile,
+                    authToken,
+                    onApproval: process.stdin.isTTY
+                        ? (req) =>
+                              confirmAction(
+                                  `Approve payment of $${req.amountUsdc} USDC to ${req.payTo} (${req.hostname} / ${req.network}${
+                                      req.resourceLabel ? ` / ${req.resourceLabel}` : ""
+                                  })?`,
+                                  { timeoutMs: activePolicy.approvalTimeoutSeconds * 1000 },
+                              )
+                        : undefined,
+                    onEvent: (event) => {
+                        logEvent(event);
+                        void notifier(event);
+                    },
+                });
 
-            const shutdown = async () => {
-                console.error("\nShutting down x402-leash...");
-                await running.close();
-                if (authToken && existsSync(paths.tokenFile)) {
-                    try {
-                        if (readFileSync(paths.tokenFile, "utf8").trim() === authToken) {
-                            unlinkSync(paths.tokenFile);
-                        }
-                    } catch {
-                        // Kapanış temizliği hata verirse sessizce çık
-                    }
+                lock.updatePort(running.port);
+
+                if (authToken) {
+                    mkdirSync(dirname(paths.tokenFile), { recursive: true, mode: 0o700 });
+                    writeFileSync(paths.tokenFile, `${authToken}\n`, { encoding: "utf8", mode: 0o600 });
+                    console.error(`Auth token file: ${paths.tokenFile} (header: X-Leash-Token; auto-loaded by "mcp")`);
+                } else {
+                    if (existsSync(paths.tokenFile)) unlinkSync(paths.tokenFile);
+                    console.error("WARNING: Local X-Leash-Token auth is DISABLED (--no-auth).");
                 }
-                process.exit(0);
-            };
-            process.once("SIGINT", shutdown);
-            process.once("SIGTERM", shutdown);
+
+                const reloadPolicyFromDisk = async (trigger: string) => {
+                    try {
+                        const reloaded = mergePolicyWithCli(loadPolicy(policyPath), opts);
+                        await running.reloadPolicy(reloaded);
+                        activePolicy = reloaded;
+                        console.error(
+                            `[x402-leash] Policy reloaded (${trigger}): domains=[${reloaded.allowedDomains.join(", ")}] req=$${reloaded.maxPerRequestUsdc} day=$${reloaded.maxPerDayUsdc}`,
+                        );
+                    } catch (err) {
+                        console.error(
+                            `[x402-leash] Policy reload failed (${trigger}); keeping previous policy: ${
+                                err instanceof Error ? err.message : String(err)
+                            }`,
+                        );
+                    }
+                };
+
+                process.on("SIGHUP", () => {
+                    void reloadPolicyFromDisk("SIGHUP");
+                });
+
+                if (opts.watchPolicy && existsSync(policyPath)) {
+                    watcher = watch(policyPath, () => {
+                        if (reloadTimer) clearTimeout(reloadTimer);
+                        reloadTimer = setTimeout(() => {
+                            void reloadPolicyFromDisk("file-watch");
+                        }, 150);
+                    });
+                }
+
+                console.error(`x402-leash listening on ${running.url}/proxy/<target-url>`);
+                console.error(`MCP endpoint:    ${running.url}/mcp/<target-mcp-url>`);
+                console.error(`Signer address:  ${signer.address}`);
+                console.error(`Networks:        ${activePolicy.allowedNetworks.join(", ")}`);
+                console.error(
+                    `Caps (USDC):     req=$${activePolicy.maxPerRequestUsdc} | session=$${activePolicy.maxPerSessionUsdc} | 24h=$${activePolicy.maxPerDayUsdc}${
+                        activePolicy.askAboveUsdc ? ` | askAbove=$${activePolicy.askAboveUsdc}` : ""
+                    }`,
+                );
+                console.error(
+                    `Allowed domains: ${
+                        activePolicy.allowedDomains.length > 0
+                            ? activePolicy.allowedDomains.join(", ")
+                            : "(NONE - fail-closed)"
+                    }`,
+                );
+                if (activePolicy.maxPaymentsPerMinute) {
+                    console.error(`Rate limit:      ${activePolicy.maxPaymentsPerMinute} payments/min`);
+                }
+                if (activePolicy.loopDetection) {
+                    console.error(
+                        `Loop detection:  max ${activePolicy.loopDetection.maxRepeats} repeats / ${activePolicy.loopDetection.windowSeconds}s (autoKill=${activePolicy.loopDetection.autoKill})`,
+                    );
+                }
+                console.error(
+                    `Hot reload:      kill -HUP ${process.pid}${opts.watchPolicy ? " (or edit policy.json)" : ""}`,
+                );
+                if (existsSync(paths.killFile)) {
+                    console.error(
+                        `WARNING:         KILL-SWITCH IS ACTIVE (${paths.killFile}). Run "x402-leash resume" to allow signing.`,
+                    );
+                }
+                console.error(`Emergency stop:  run "x402-leash kill" in another terminal.\n`);
+
+                const shutdown = async () => {
+                    console.error("\nShutting down x402-leash...");
+                    if (reloadTimer) clearTimeout(reloadTimer);
+                    watcher?.close();
+                    await running.close();
+                    lock.release();
+                    if (authToken && existsSync(paths.tokenFile)) {
+                        try {
+                            if (readFileSync(paths.tokenFile, "utf8").trim() === authToken) {
+                                unlinkSync(paths.tokenFile);
+                            }
+                        } catch {
+                            // Kapanış temizliği hata verirse sessizce çık
+                        }
+                    }
+                    process.exit(0);
+                };
+                process.once("SIGINT", shutdown);
+                process.once("SIGTERM", shutdown);
+            } catch (err) {
+                watcher?.close();
+                lock.release();
+                throw err;
+            }
         },
     );
 
@@ -255,10 +388,11 @@ program
 
 program
     .command("status")
-    .description("Show wallet address, kill-switch status, policy caps, and rolling 24h spend")
-    .action(() => {
+    .description("Show wallet address, live daemon state, kill-switch status, policy caps, and rolling 24h spend")
+    .option("--json", "Output status as JSON", false)
+    .action(async (opts: { json: boolean }) => {
         const paths = resolveLeashPaths();
-        let address = "(not initialized)";
+        let address: string | null = null;
         if (existsSync(paths.keystoreFile)) {
             const ks = JSON.parse(readFileSync(paths.keystoreFile, "utf8")) as EncryptedKeystore;
             address = ks.address;
@@ -267,25 +401,160 @@ program
         const policy = loadPolicy(paths.policyFile);
         const ledger = new LedgerStore(paths.ledgerFile);
         const dailySpend = atomicToUsdc(ledger.getRollingDailySpend());
+        const killActive = existsSync(paths.killFile);
+        const daemon = await probeRunningDaemon(paths);
+
+        if (opts.json) {
+            console.log(
+                JSON.stringify(
+                    {
+                        homeDir: paths.homeDir,
+                        wallet: address,
+                        killActive,
+                        rolling24hUsdc: dailySpend,
+                        daemon,
+                        policy,
+                    },
+                    null,
+                    2,
+                ),
+            );
+            return;
+        }
 
         console.log(`Home dir:        ${paths.homeDir}`);
-        console.log(`Wallet:          ${address}`);
-        console.log(`Kill-switch:     ${existsSync(paths.killFile) ? "ACTIVE (blocking all payments)" : "inactive"}`);
+        console.log(`Wallet:          ${address ?? "(not initialized)"}`);
+        if (daemon.running) {
+            const liveDetail = daemon.health
+                ? `session=$${daemon.health.sessionSpentUsdc ?? "0"} reserved=$${daemon.health.reservedUsdc ?? "0"}`
+                : "health unreachable";
+            console.log(`Daemon:          RUNNING (PID ${daemon.pid} at ${daemon.url} | ${liveDetail})`);
+        } else if (daemon.staleLock) {
+            console.log(`Daemon:          stopped (stale lock for PID ${daemon.pid})`);
+        } else {
+            console.log(`Daemon:          stopped`);
+        }
+        console.log(`Kill-switch:     ${killActive ? "ACTIVE (blocking all payments)" : "inactive"}`);
         console.log(`Rolling 24h:     $${dailySpend} / $${policy.maxPerDayUsdc} USDC`);
-        console.log(`Caps (req/sess): $${policy.maxPerRequestUsdc} / $${policy.maxPerSessionUsdc} USDC`);
+        console.log(
+            `Caps (req/sess): $${policy.maxPerRequestUsdc} / $${policy.maxPerSessionUsdc} USDC${
+                policy.askAboveUsdc
+                    ? ` (askAbove=$${policy.askAboveUsdc}, timeout=${policy.approvalTimeoutSeconds}s)`
+                    : ""
+            }`,
+        );
         console.log(`Networks:        ${policy.allowedNetworks.join(", ")}`);
-        console.log(`Allowed domains: ${policy.allowedDomains.length > 0 ? policy.allowedDomains.join(", ") : "(none)"}`);
+        console.log(
+            `Allowed domains: ${policy.allowedDomains.length > 0 ? policy.allowedDomains.join(", ") : "(none)"}`,
+        );
+        console.log(
+            `Allowed payees:  ${policy.allowedPayees.length > 0 ? policy.allowedPayees.join(", ") : "(any on allowed domains)"}`,
+        );
+        if (policy.maxPaymentsPerMinute) {
+            console.log(`Rate limit:      ${policy.maxPaymentsPerMinute} payments/min`);
+        }
+        if (policy.loopDetection) {
+            console.log(
+                `Loop detection:  ${policy.loopDetection.maxRepeats} repeats / ${policy.loopDetection.windowSeconds}s (autoKill=${policy.loopDetection.autoKill})`,
+            );
+        }
+        const domainCapKeys = Object.keys(policy.perDomainCaps);
+        if (domainCapKeys.length > 0) {
+            console.log(`Domain caps:     ${domainCapKeys.join(", ")}`);
+        }
+        const payeeCapKeys = Object.keys(policy.perPayeeCaps);
+        if (payeeCapKeys.length > 0) {
+            console.log(`Payee caps:      ${payeeCapKeys.join(", ")}`);
+        }
+    });
+
+program
+    .command("balance")
+    .description("Fetch on-chain ETH and USDC balances for the initialized agent wallet")
+    .option("--json", "Output balances as JSON", false)
+    .action(async (opts: { json: boolean }) => {
+        const paths = resolveLeashPaths();
+        if (!existsSync(paths.keystoreFile)) {
+            throw new Error(`Keystore not found at ${paths.keystoreFile}. Run "x402-leash init" first.`);
+        }
+        const ks = JSON.parse(readFileSync(paths.keystoreFile, "utf8")) as EncryptedKeystore;
+        const policy = loadPolicy(paths.policyFile);
+        const reports = await fetchWalletBalances(ks.address, policy);
+
+        if (opts.json) {
+            console.log(JSON.stringify(reports, null, 2));
+            return;
+        }
+
+        console.log(`Wallet: ${ks.address}`);
+        for (const r of reports) {
+            if (r.error) {
+                console.log(`  ${r.chainName} (${r.network}): ERROR - ${r.error}`);
+                continue;
+            }
+            const assetSummary = r.assets.map((a) => `$${a.balanceUsdc} USDC (${a.asset.slice(0, 10)}...)`).join(", ");
+            console.log(`  ${r.chainName} (${r.network}): ${assetSummary || "(no assets)"} | ${r.ethBalance} ETH`);
+        }
+    });
+
+program
+    .command("doctor")
+    .description("Verify wallet permissions, policy schema, ledger hash chain, and optional RPC connectivity")
+    .option("--rpc", "Also test RPC connectivity for configured networks", false)
+    .option("--json", "Output report as JSON", false)
+    .action(async (opts: { rpc: boolean; json: boolean }) => {
+        const paths = resolveLeashPaths();
+        const report = await runDoctor(paths, { checkRpc: opts.rpc });
+
+        if (opts.json) {
+            console.log(JSON.stringify(report, null, 2));
+        } else {
+            for (const c of report.checks) {
+                const tag = c.status === "pass" ? "PASS" : c.status === "warn" ? "WARN" : "FAIL";
+                console.log(`[${tag}] ${c.name.padEnd(18)} ${c.detail}`);
+            }
+        }
+
+        if (!report.ok) {
+            process.exitCode = 1;
+        }
     });
 
 program
     .command("ledger")
-    .description("Inspect local JSONL payment audit log")
+    .description("Inspect, verify, or rotate the local hash-chained JSONL payment audit log")
     .option("--today", "Show only the last 24 hours", false)
-    .option("--csv", "Output as CSV", false)
+    .option("--csv", "Output as CSV (with spreadsheet formula-injection protection)", false)
+    .option("--verify", "Verify SHA-256 hash chain integrity", false)
+    .option("--rotate", "Archive ledger entries older than 24 hours while preserving chain continuity", false)
     .option("-n, --limit <count>", "Maximum rows to display (from newest)", "50")
-    .action((opts: { today: boolean; csv: boolean; limit: string }) => {
+    .action((opts: { today: boolean; csv: boolean; verify: boolean; rotate: boolean; limit: string }) => {
         const paths = resolveLeashPaths();
         const ledger = new LedgerStore(paths.ledgerFile);
+
+        if (opts.verify) {
+            const result = ledger.verify();
+            if (result.ok) {
+                console.log(`Ledger OK: ${result.entries} entries verified.`);
+            } else {
+                console.error(
+                    `Ledger verification FAILED${result.brokenAtLine ? ` at line ${result.brokenAtLine}` : ""}: ${result.reason}`,
+                );
+                process.exitCode = 1;
+            }
+            return;
+        }
+
+        if (opts.rotate) {
+            const result = ledger.rotate();
+            if (!result.archivePath) {
+                console.log(`Nothing to rotate (${result.kept} entries within the last 24h).`);
+            } else {
+                console.log(`Rotated ${result.archived} entries to ${result.archivePath} (${result.kept} kept).`);
+            }
+            return;
+        }
+
         let entries = ledger.readAll();
 
         if (opts.today) {
@@ -300,9 +569,17 @@ program
             console.log("timestamp,status,amount_usdc,network,hostname,pay_to,tx_hash,reason");
             for (const e of slice) {
                 const amt = e.amountAtomic ? atomicToUsdc(BigInt(e.amountAtomic)) : "";
-                const reason = (e.reason ?? "").replace(/"/g, '""');
                 console.log(
-                    `${e.timestamp},${e.status},${amt},${e.network ?? ""},${e.hostname},${e.payTo ?? ""},${e.txHash ?? ""},"${reason}"`,
+                    formatCsvRow([
+                        e.timestamp,
+                        e.status,
+                        amt,
+                        e.network ?? "",
+                        e.hostname,
+                        e.payTo ?? "",
+                        e.txHash ?? "",
+                        e.reason ?? "",
+                    ]),
                 );
             }
             return;

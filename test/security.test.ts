@@ -32,9 +32,7 @@ function rawRequest(
         const req = httpRequest({ hostname: "127.0.0.1", port, path, method, headers }, (res) => {
             const chunks: Buffer[] = [];
             res.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
-            res.on("end", () =>
-                resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }),
-            );
+            res.on("end", () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }));
         });
         req.on("error", reject);
         req.end();
@@ -267,11 +265,9 @@ describe("Local proxy surface hardening", () => {
     });
 
     it("blocks embedded URL credentials and non-HTTP schemes", async () => {
-        const creds = await rawRequest(
-            proxy.port,
-            `/proxy/http://user:pass@127.0.0.1:${echoPort}/ok`,
-            { "x-leash-token": AUTH_TOKEN },
-        );
+        const creds = await rawRequest(proxy.port, `/proxy/http://user:pass@127.0.0.1:${echoPort}/ok`, {
+            "x-leash-token": AUTH_TOKEN,
+        });
         const fileScheme = await rawRequest(proxy.port, "/proxy/file:///etc/passwd", {
             "x-leash-token": AUTH_TOKEN,
         });

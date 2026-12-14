@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type Server } from "node:http";
+import { getAddress, isAddress, isHex, verifyTypedData, type Hex } from "viem";
 import { BASE_SEPOLIA, DEFAULT_ALLOWED_ASSETS } from "../policy/schema.js";
 
 export interface RunningMockServer {
@@ -19,6 +20,131 @@ interface RouteQuote {
 
 const DEFAULT_PAY_TO = "0x1111111111111111111111111111111111111111" as const;
 const SEPOLIA_USDC = DEFAULT_ALLOWED_ASSETS[BASE_SEPOLIA]![0]!;
+
+const EIP3009_TYPES = {
+    TransferWithAuthorization: [
+        { name: "from", type: "address" },
+        { name: "to", type: "address" },
+        { name: "value", type: "uint256" },
+        { name: "validAfter", type: "uint256" },
+        { name: "validBefore", type: "uint256" },
+        { name: "nonce", type: "bytes32" },
+    ],
+} as const;
+
+export interface ExpectedEip3009Payment {
+    network: string;
+    asset: string;
+    amount: string;
+    payTo: string;
+    domainName?: string;
+    domainVersion?: string;
+    nowSeconds?: number;
+}
+
+/**
+ * x402 v2 exact EVM (EIP-3009 TransferWithAuthorization) ödeme yükünü
+ * kriptografik olarak doğrular (imza, tutar, alıcı, sözleşme, zincir ve geçerlilik penceresi).
+ */
+export async function verifyEip3009PaymentPayload(
+    decoded: Record<string, unknown> | null,
+    expected: ExpectedEip3009Payment,
+): Promise<{ valid: true; payer: `0x${string}` } | { valid: false; reason: string }> {
+    if (!decoded || decoded.x402Version !== 2) {
+        return { valid: false, reason: "Invalid or missing x402 v2 payload" };
+    }
+
+    const accepted = decoded.accepted as Record<string, unknown> | undefined;
+    const payload = decoded.payload as Record<string, unknown> | undefined;
+    const auth = payload?.authorization as Record<string, unknown> | undefined;
+    const signature = payload?.signature;
+
+    if (
+        !accepted ||
+        accepted.scheme !== "exact" ||
+        accepted.network !== expected.network ||
+        typeof accepted.asset !== "string" ||
+        accepted.asset.toLowerCase() !== expected.asset.toLowerCase() ||
+        accepted.amount !== expected.amount ||
+        typeof accepted.payTo !== "string" ||
+        accepted.payTo.toLowerCase() !== expected.payTo.toLowerCase()
+    ) {
+        return { valid: false, reason: "Accepted payment requirements do not match challenge" };
+    }
+
+    if (
+        !auth ||
+        typeof auth.from !== "string" ||
+        !isAddress(auth.from) ||
+        typeof auth.to !== "string" ||
+        !isAddress(auth.to) ||
+        typeof auth.value !== "string" ||
+        !/^\d+$/.test(auth.value) ||
+        typeof auth.validAfter !== "string" ||
+        !/^\d+$/.test(auth.validAfter) ||
+        typeof auth.validBefore !== "string" ||
+        !/^\d+$/.test(auth.validBefore) ||
+        typeof auth.nonce !== "string" ||
+        !/^0x[0-9a-fA-F]{64}$/.test(auth.nonce) ||
+        typeof signature !== "string" ||
+        !isHex(signature)
+    ) {
+        return { valid: false, reason: "Malformed EIP-3009 authorization fields" };
+    }
+
+    if (auth.to.toLowerCase() !== expected.payTo.toLowerCase()) {
+        return { valid: false, reason: "Authorization recipient does not match payTo" };
+    }
+    if (BigInt(auth.value) !== BigInt(expected.amount)) {
+        return { valid: false, reason: "Authorization value does not match challenge amount" };
+    }
+
+    const nowSec = BigInt(expected.nowSeconds ?? Math.floor(Date.now() / 1000));
+    const validAfter = BigInt(auth.validAfter);
+    const validBefore = BigInt(auth.validBefore);
+    if (nowSec < validAfter || nowSec >= validBefore) {
+        return { valid: false, reason: "Authorization is expired or not yet valid" };
+    }
+
+    const chainIdMatch = /^eip155:(\d+)$/.exec(expected.network);
+    if (!chainIdMatch) {
+        return { valid: false, reason: `Unsupported network "${expected.network}"` };
+    }
+    const chainId = Number(chainIdMatch[1]);
+    const payer = getAddress(auth.from);
+
+    try {
+        const verified = await verifyTypedData({
+            address: payer,
+            domain: {
+                name: expected.domainName ?? "USDC",
+                version: expected.domainVersion ?? "2",
+                chainId,
+                verifyingContract: getAddress(expected.asset),
+            },
+            types: EIP3009_TYPES,
+            primaryType: "TransferWithAuthorization",
+            message: {
+                from: payer,
+                to: getAddress(auth.to),
+                value: BigInt(auth.value),
+                validAfter,
+                validBefore,
+                nonce: auth.nonce as Hex,
+            },
+            signature,
+        });
+        if (!verified) {
+            return { valid: false, reason: "EIP-3009 cryptographic signature verification failed" };
+        }
+        return { valid: true, payer };
+    } catch (err) {
+        return {
+            valid: false,
+            reason: `Signature verification error: ${err instanceof Error ? err.message : String(err)}`,
+        };
+    }
+}
 
 function encodeHeader(obj: unknown): string {
     return Buffer.from(JSON.stringify(obj), "utf8").toString("base64");
@@ -40,10 +166,7 @@ async function readTextBody(req: IncomingMessage): Promise<string> {
     return Buffer.concat(chunks).toString("utf8");
 }
 
-export async function startMockX402Server(
-    port = 0,
-    payTo: `0x${string}` = DEFAULT_PAY_TO,
-): Promise<RunningMockServer> {
+export async function startMockX402Server(port = 0, payTo: `0x${string}` = DEFAULT_PAY_TO): Promise<RunningMockServer> {
     const routes: Record<string, RouteQuote> = {
         "GET /weather": {
             network: BASE_SEPOLIA,
@@ -135,27 +258,21 @@ export async function startMockX402Server(
         }
 
         const decoded = decodeSignatureHeader(sigHeader);
-        const accepted = decoded?.accepted as Record<string, unknown> | undefined;
-        const payload = decoded?.payload as Record<string, unknown> | undefined;
-        const auth = payload?.authorization as Record<string, unknown> | undefined;
-        const signature = payload?.signature;
+        const verification = await verifyEip3009PaymentPayload(decoded, {
+            network: quote.network,
+            asset: quote.asset,
+            amount: quote.amount,
+            payTo,
+            domainName: "USDC",
+            domainVersion: "2",
+        });
 
-        const valid =
-            decoded?.x402Version === 2 &&
-            accepted?.scheme === "exact" &&
-            accepted?.network === quote.network &&
-            accepted?.asset === quote.asset &&
-            accepted?.amount === quote.amount &&
-            accepted?.payTo === payTo &&
-            typeof signature === "string" &&
-            /^0x[0-9a-fA-F]{130,}$/.test(signature);
-
-        if (!valid) {
+        if (!verification.valid) {
             res.writeHead(402, {
                 "content-type": "application/json",
                 "payment-required": encodeHeader(paymentRequired),
             });
-            res.end(JSON.stringify({ error: "Invalid payment signature payload" }));
+            res.end(JSON.stringify({ error: "Invalid payment signature payload", reason: verification.reason }));
             return;
         }
 
@@ -164,7 +281,7 @@ export async function startMockX402Server(
             success: true,
             transaction: mockTxHash,
             network: quote.network,
-            payer: typeof auth?.from === "string" ? auth.from : undefined,
+            payer: verification.payer,
         };
 
         res.writeHead(200, {
@@ -177,7 +294,14 @@ export async function startMockX402Server(
             return;
         }
 
-        res.end(JSON.stringify({ ok: true, city: parsed.searchParams.get("city") ?? "Samsun", tempC: 12, txHash: mockTxHash }));
+        res.end(
+            JSON.stringify({
+                ok: true,
+                city: parsed.searchParams.get("city") ?? "Samsun",
+                tempC: 12,
+                txHash: mockTxHash,
+            }),
+        );
     });
 
     await new Promise<void>((resolve, reject) => {
@@ -202,6 +326,7 @@ export async function startMockX402Server(
         payTo,
         close: () =>
             new Promise<void>((resolve, reject) => {
+                server.closeAllConnections?.();
                 server.close((err) => (err ? reject(err) : resolve()));
             }),
     };

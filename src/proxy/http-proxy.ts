@@ -3,16 +3,23 @@ import { lookup } from "node:dns/promises";
 import { existsSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { isIP } from "node:net";
-import {
-    matchesDomain,
-    type DenialCode,
-    type PaymentRequiredLike,
-    type PolicyEngine,
-} from "../policy/engine.js";
+import { matchesDomain, type DenialCode, type PaymentRequiredLike, type PolicyEngine } from "../policy/engine.js";
 import type { LeashPolicy } from "../policy/schema.js";
+import { BlockedAddressError, isLocalHostname, isPrivateOrReservedIp, stripIpv6Brackets } from "../utils/net.js";
 import { atomicToUsdc } from "../utils/paths.js";
-import type { PaymentSigner } from "./signer.js";
 import { handleMcpHttpRequest } from "./mcp-wrapper.js";
+import type { PaymentSigner } from "./signer.js";
+import {
+    createUpstreamClient,
+    ResponseTooLargeError,
+    streamResponse,
+    STRIP_RESPONSE_HEADERS,
+    type UpstreamClient,
+    type UpstreamResponse,
+} from "./upstream.js";
+
+export { STRIP_RESPONSE_HEADERS };
+
 export type ProxyEvent =
     | { type: "paid"; targetUrl: string; amountUsdc: string; payTo: string; network: string; txHash?: string }
     | { type: "unconfirmed"; targetUrl: string; amountUsdc: string; payTo: string; reason: string }
@@ -34,10 +41,13 @@ export interface LeashProxyOptions {
     policy: LeashPolicy;
     engine: PolicyEngine;
     signer: PaymentSigner;
+    signerFactory?: (policy: LeashPolicy) => PaymentSigner;
     killFilePath: string;
     authToken?: string;
     maxBodyBytes?: number;
+    maxResponseBytes?: number;
     upstreamTimeoutMs?: number;
+    approvalTimeoutMs?: number;
     onApproval?: (req: ApprovalRequest) => Promise<boolean>;
     onEvent?: (event: ProxyEvent) => void;
 }
@@ -47,10 +57,12 @@ export interface RunningLeashProxy {
     host: string;
     port: number;
     url: string;
+    reloadPolicy: (newPolicy: LeashPolicy) => Promise<void>;
     close: () => Promise<void>;
 }
 
 const DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MB
+const DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024; // 10 MB
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 30_000;
 const MAX_HEADER_BYTES = 64 * 1024;
 const PROXY_PREFIX = "/proxy/";
@@ -70,19 +82,6 @@ const STRIP_REQUEST_HEADERS = new Set([
     "payment-signature",
     "x-payment",
     "x-leash-token",
-]);
-
-export const STRIP_RESPONSE_HEADERS = new Set([
-    "connection",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
-    "content-length",
-    "content-encoding",
 ]);
 
 const LOOPBACK_HOST_HEADER_RE = /^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/i;
@@ -109,33 +108,43 @@ function tokensMatch(expected: string, provided: string): boolean {
     return timingSafeEqual(a, b);
 }
 
-function isPrivateOrReservedIp(ip: string): boolean {
-    const lower = ip.toLowerCase();
-    if (lower.startsWith("::ffff:")) {
-        return isPrivateOrReservedIp(lower.slice(7));
+export function extractBlockedAddressError(err: unknown): BlockedAddressError | null {
+    let cur: unknown = err;
+    for (let depth = 0; depth < 4 && cur; depth++) {
+        if (cur instanceof BlockedAddressError) return cur;
+        if (typeof cur === "object" && "cause" in cur) {
+            cur = (cur as { cause?: unknown }).cause;
+        } else {
+            break;
+        }
     }
+    return null;
+}
 
-    const version = isIP(lower);
-    if (version === 4) {
-        const parts = lower.split(".").map(Number);
-        const a = parts[0]!;
-        const b = parts[1]!;
-        if (a === 0 || a === 10 || a === 127) return true;
-        if (a === 169 && b === 254) return true; // link-local / cloud metadata
-        if (a === 172 && b >= 16 && b <= 31) return true;
-        if (a === 192 && b === 168) return true;
-        if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
-        return false;
+export async function awaitApprovalWithTimeout(
+    onApproval: (req: ApprovalRequest) => Promise<boolean>,
+    req: ApprovalRequest,
+    timeoutMs: number,
+): Promise<"approved" | "rejected" | "timeout"> {
+    if (timeoutMs <= 0) {
+        return (await onApproval(req)) ? "approved" : "rejected";
     }
-
-    if (version === 6) {
-        if (lower === "::" || lower === "::1") return true;
-        if (lower.startsWith("fc") || lower.startsWith("fd")) return true; // ULA
-        if (/^fe[89ab]/.test(lower)) return true; // link-local
-        return false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+        const result = await Promise.race<"approved" | "rejected" | "timeout">([
+            onApproval(req).then(
+                (ok) => (ok ? "approved" : "rejected"),
+                () => "rejected",
+            ),
+            new Promise<"timeout">((resolve) => {
+                timer = setTimeout(() => resolve("timeout"), timeoutMs);
+                timer.unref?.();
+            }),
+        ]);
+        return result;
+    } finally {
+        if (timer) clearTimeout(timer);
     }
-
-    return true;
 }
 
 function extractTargetUrl(reqUrl: string | undefined, prefix = PROXY_PREFIX): string | null {
@@ -152,8 +161,19 @@ function extractTargetUrl(reqUrl: string | undefined, prefix = PROXY_PREFIX): st
     return raw;
 }
 
-export async function validateOutboundUrl(rawUrl: string, policy: LeashPolicy): Promise<{ ok: true; url: URL } | { ok: false; reason: string }> {
-    if (/[\u0000-\u001f\u007f]/.test(rawUrl)) {
+function hasControlChars(text: string): boolean {
+    for (let i = 0; i < text.length; i++) {
+        const code = text.charCodeAt(i);
+        if (code <= 0x1f || code === 0x7f) return true;
+    }
+    return false;
+}
+
+export async function validateOutboundUrl(
+    rawUrl: string,
+    policy: LeashPolicy,
+): Promise<{ ok: true; url: URL } | { ok: false; reason: string }> {
+    if (hasControlChars(rawUrl)) {
         return { ok: false, reason: "Control characters in target URL are forbidden" };
     }
     let parsed: URL;
@@ -167,11 +187,11 @@ export async function validateOutboundUrl(rawUrl: string, policy: LeashPolicy): 
         return { ok: false, reason: "Credentials in target URL are forbidden" };
     }
 
-    const hostname = parsed.hostname.toLowerCase().replace(/\.$/, "");
-    const isLocal = hostname === "localhost" || hostname === "127.0.0.1";
-    const protocolOk =
-        parsed.protocol === "https:" ||
-        (policy.allowLocalhost && isLocal && parsed.protocol === "http:");
+    const hostname = stripIpv6Brackets(parsed.hostname.toLowerCase()).replace(/\.$/, "");
+    const isLocal = isLocalHostname(hostname);
+    const protocolOk = isLocal
+        ? policy.allowLocalhost && (parsed.protocol === "http:" || parsed.protocol === "https:")
+        : parsed.protocol === "https:";
 
     if (!protocolOk) {
         return { ok: false, reason: `Disallowed protocol/host: ${parsed.protocol}//${hostname}` };
@@ -221,19 +241,24 @@ export async function readRequestBody(req: IncomingMessage, maxBytes: number): P
     return chunks.length > 0 ? Buffer.concat(chunks) : undefined;
 }
 
-export function buildForwardHeaders(incoming: IncomingMessage["headers"], extra?: Record<string, string>): Headers {
-    const out = new Headers();
+export function buildForwardHeaders(
+    incoming: IncomingMessage["headers"],
+    extra?: Record<string, string>,
+): Array<[string, string]> {
+    const out: Array<[string, string]> = [];
+    const extraKeys = new Set(extra ? Object.keys(extra).map((k) => k.toLowerCase()) : []);
     for (const [key, value] of Object.entries(incoming)) {
-        if (!value || STRIP_REQUEST_HEADERS.has(key.toLowerCase())) continue;
+        const lower = key.toLowerCase();
+        if (!value || STRIP_REQUEST_HEADERS.has(lower) || extraKeys.has(lower)) continue;
         if (Array.isArray(value)) {
-            for (const item of value) out.append(key, item);
+            for (const item of value) out.push([lower, item]);
         } else {
-            out.set(key, value);
+            out.push([lower, value]);
         }
     }
     if (extra) {
         for (const [key, value] of Object.entries(extra)) {
-            out.set(key, value);
+            out.push([key.toLowerCase(), value]);
         }
     }
     return out;
@@ -263,22 +288,35 @@ export function sendJson(res: ServerResponse, status: number, body: unknown): vo
     res.end(payload);
 }
 
-async function relayResponse(upstream: Response, res: ServerResponse): Promise<void> {
-    const headers: Record<string, string> = {};
-    upstream.headers.forEach((value, key) => {
-        if (STRIP_RESPONSE_HEADERS.has(key.toLowerCase())) return;
-        headers[key] = value;
-    });
-    const body = Buffer.from(await upstream.arrayBuffer());
-    headers["content-length"] = String(body.length);
-    res.writeHead(upstream.status, headers);
-    res.end(body);
+async function relayOrReportTooLarge(
+    upstream: UpstreamResponse,
+    res: ServerResponse,
+    maxResponseBytes: number,
+): Promise<void> {
+    try {
+        await streamResponse(upstream, res, maxResponseBytes);
+    } catch (err) {
+        if (err instanceof ResponseTooLargeError && !res.headersSent) {
+            sendJson(res, 502, {
+                error: "upstream_response_too_large",
+                maxResponseBytes: err.maxBytes,
+                reason: err.message,
+            });
+            return;
+        }
+        throw err;
+    }
 }
 
 export async function startLeashProxy(options: LeashProxyOptions): Promise<RunningLeashProxy> {
     const host = options.host ?? "127.0.0.1";
     const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
+    const maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
     const timeoutMs = options.upstreamTimeoutMs ?? DEFAULT_UPSTREAM_TIMEOUT_MS;
+
+    let currentPolicy: LeashPolicy = options.policy;
+    let currentSigner: PaymentSigner = options.signer;
+    const upstream: UpstreamClient = createUpstreamClient(() => currentPolicy.allowLocalhost);
 
     const server = createServer(async (req, res) => {
         try {
@@ -312,10 +350,14 @@ export async function startLeashProxy(options: LeashProxyOptions): Promise<Runni
                 sendJson(res, 200, {
                     ok: true,
                     authRequired: Boolean(options.authToken),
-                    address: options.signer.address,
+                    address: currentSigner.address,
                     killActive: stats.killActive,
                     sessionSpentUsdc: atomicToUsdc(stats.sessionSpentAtomic),
                     reservedUsdc: atomicToUsdc(stats.reservedAtomic),
+                    maxPerRequestUsdc: currentPolicy.maxPerRequestUsdc,
+                    maxPerSessionUsdc: currentPolicy.maxPerSessionUsdc,
+                    maxPerDayUsdc: currentPolicy.maxPerDayUsdc,
+                    allowedDomains: currentPolicy.allowedDomains,
                 });
                 return;
             }
@@ -328,12 +370,19 @@ export async function startLeashProxy(options: LeashProxyOptions): Promise<Runni
                 return;
             }
 
+            const approvalTimeoutMs = options.approvalTimeoutMs ?? currentPolicy.approvalTimeoutSeconds * 1000;
+
             const mcpTargetUrl = extractTargetUrl(req.url, MCP_PREFIX);
             if (mcpTargetUrl) {
                 await handleMcpHttpRequest(req, res, mcpTargetUrl, {
                     ...options,
+                    policy: currentPolicy,
+                    signer: currentSigner,
+                    upstream,
                     maxBodyBytes,
+                    maxResponseBytes,
                     upstreamTimeoutMs: timeoutMs,
+                    approvalTimeoutMs,
                 });
                 return;
             }
@@ -347,7 +396,7 @@ export async function startLeashProxy(options: LeashProxyOptions): Promise<Runni
                 return;
             }
 
-            const check = await validateOutboundUrl(targetUrl, options.policy);
+            const check = await validateOutboundUrl(targetUrl, currentPolicy);
             if (!check.ok) {
                 options.onEvent?.({ type: "denied", targetUrl, code: "PROXY_BLOCKED", reason: check.reason });
                 sendJson(res, 403, { error: "x402_proxy_blocked", reason: check.reason });
@@ -370,16 +419,33 @@ export async function startLeashProxy(options: LeashProxyOptions): Promise<Runni
             check.url.hash = "";
             const normalizedUrl = check.url.toString();
 
-            let initialRes: Response;
+            const abortController = new AbortController();
+            const onReqClose = () => abortController.abort();
+            req.once("close", onReqClose);
+            const initialSignal = AbortSignal.any([abortController.signal, AbortSignal.timeout(timeoutMs)]);
+
+            let initialRes: UpstreamResponse;
             try {
-                initialRes = await fetch(normalizedUrl, {
+                initialRes = await upstream.fetch(normalizedUrl, {
                     method,
                     headers: buildForwardHeaders(req.headers),
                     body: requestBody,
                     redirect: "manual",
-                    signal: AbortSignal.timeout(timeoutMs),
+                    signal: initialSignal,
                 });
             } catch (err) {
+                req.off("close", onReqClose);
+                const blocked = extractBlockedAddressError(err);
+                if (blocked) {
+                    options.onEvent?.({
+                        type: "denied",
+                        targetUrl: normalizedUrl,
+                        code: "PROXY_BLOCKED",
+                        reason: blocked.message,
+                    });
+                    sendJson(res, 403, { error: "x402_proxy_blocked", reason: blocked.message });
+                    return;
+                }
                 sendJson(res, 502, {
                     error: "upstream_fetch_failed",
                     reason: err instanceof Error ? err.message : "Network error",
@@ -388,15 +454,21 @@ export async function startLeashProxy(options: LeashProxyOptions): Promise<Runni
             }
 
             if (initialRes.status !== 402) {
-                await relayResponse(initialRes, res);
+                try {
+                    await relayOrReportTooLarge(initialRes, res, maxResponseBytes);
+                } finally {
+                    req.off("close", onReqClose);
+                }
                 return;
             }
 
+            req.off("close", onReqClose);
             const paymentRequired = parsePaymentRequiredHeader(initialRes.headers.get("payment-required"));
             if (!paymentRequired) {
-                await relayResponse(initialRes, res);
+                await relayOrReportTooLarge(initialRes, res, maxResponseBytes);
                 return;
             }
+            await initialRes.body?.cancel().catch(() => undefined);
 
             const decision = await options.engine.evaluateAndReserve(normalizedUrl, paymentRequired);
             if (!decision.allowed) {
@@ -426,19 +498,30 @@ export async function startLeashProxy(options: LeashProxyOptions): Promise<Runni
                     return;
                 }
 
-                const approved = await options.onApproval({
-                    targetUrl: normalizedUrl,
-                    hostname: reservation.hostname,
-                    amountUsdc,
-                    payTo: reservation.requirement.payTo,
-                    network: reservation.requirement.network,
-                });
+                const approvalOutcome = await awaitApprovalWithTimeout(
+                    options.onApproval,
+                    {
+                        targetUrl: normalizedUrl,
+                        hostname: reservation.hostname,
+                        amountUsdc,
+                        payTo: reservation.requirement.payTo,
+                        network: reservation.requirement.network,
+                    },
+                    approvalTimeoutMs,
+                );
 
-                if (!approved) {
-                    const reason = "Rejected by operator approval prompt";
+                if (approvalOutcome !== "approved") {
+                    const isTimeout = approvalOutcome === "timeout";
+                    const reason = isTimeout
+                        ? `Operator approval timed out after ${Math.ceil(approvalTimeoutMs / 1000)}s`
+                        : "Rejected by operator approval prompt";
                     await reservation.release(reason);
                     options.onEvent?.({ type: "aborted", targetUrl: normalizedUrl, amountUsdc, reason });
-                    sendJson(res, 403, { error: "x402_payment_rejected_by_user", reason, amountUsdc });
+                    sendJson(res, 403, {
+                        error: isTimeout ? "x402_approval_timeout" : "x402_payment_rejected_by_user",
+                        reason,
+                        amountUsdc,
+                    });
                     return;
                 }
             }
@@ -454,7 +537,7 @@ export async function startLeashProxy(options: LeashProxyOptions): Promise<Runni
 
             let paymentHeaders: Record<string, string>;
             try {
-                paymentHeaders = await options.signer.sign(paymentRequired, reservation.requirement);
+                paymentHeaders = await currentSigner.sign(paymentRequired, reservation.requirement);
             } catch (err) {
                 const reason = `Signing failed: ${err instanceof Error ? err.message : "unknown error"}`;
                 await reservation.release(reason);
@@ -463,9 +546,9 @@ export async function startLeashProxy(options: LeashProxyOptions): Promise<Runni
                 return;
             }
 
-            let paidRes: Response;
+            let paidRes: UpstreamResponse;
             try {
-                paidRes = await fetch(normalizedUrl, {
+                paidRes = await upstream.fetch(normalizedUrl, {
                     method,
                     headers: buildForwardHeaders(req.headers, paymentHeaders),
                     body: requestBody,
@@ -473,8 +556,22 @@ export async function startLeashProxy(options: LeashProxyOptions): Promise<Runni
                     signal: AbortSignal.timeout(timeoutMs),
                 });
             } catch (err) {
-                const reason = `Upstream retry failed after transmitting signature: ${err instanceof Error ? err.message : "network error"
-                    }`;
+                const blocked = extractBlockedAddressError(err);
+                if (blocked) {
+                    // Bağlantı kurulmadan DNS rebinding engellendi -> imza ağa gönderilmedi
+                    await reservation.release(blocked.message);
+                    options.onEvent?.({
+                        type: "denied",
+                        targetUrl: normalizedUrl,
+                        code: "PROXY_BLOCKED",
+                        reason: blocked.message,
+                    });
+                    sendJson(res, 403, { error: "x402_proxy_blocked", reason: blocked.message });
+                    return;
+                }
+                const reason = `Upstream retry failed after transmitting signature: ${
+                    err instanceof Error ? err.message : "network error"
+                }`;
                 await reservation.commit("signed_unconfirmed", undefined, reason);
                 options.onEvent?.({
                     type: "unconfirmed",
@@ -487,7 +584,7 @@ export async function startLeashProxy(options: LeashProxyOptions): Promise<Runni
                 return;
             }
 
-            const receipt = options.signer.decodeReceipt(paidRes.headers);
+            const receipt = currentSigner.decodeReceipt(paidRes.headers);
 
             if (paidRes.ok) {
                 await reservation.commit("settled", receipt?.transaction);
@@ -515,7 +612,7 @@ export async function startLeashProxy(options: LeashProxyOptions): Promise<Runni
                 });
             }
 
-            await relayResponse(paidRes, res);
+            await relayOrReportTooLarge(paidRes, res, maxResponseBytes);
         } catch (err) {
             if (!res.headersSent) {
                 sendJson(res, 500, {
@@ -544,9 +641,21 @@ export async function startLeashProxy(options: LeashProxyOptions): Promise<Runni
         host,
         port: address.port,
         url: `http://${host}:${address.port}`,
-        close: () =>
-            new Promise<void>((resolve, reject) => {
-                server.close((err) => (err ? reject(err) : resolve()));
-            }),
+        reloadPolicy: async (newPolicy: LeashPolicy) => {
+            const nextSigner = options.signerFactory ? options.signerFactory(newPolicy) : currentSigner;
+            await options.engine.updatePolicy(newPolicy);
+            currentPolicy = newPolicy;
+            currentSigner = nextSigner;
+        },
+        close: async () => {
+            server.closeIdleConnections?.();
+            server.closeAllConnections?.();
+            await Promise.all([
+                new Promise<void>((resolve, reject) => {
+                    server.close((err) => (err ? reject(err) : resolve()));
+                }),
+                upstream.close(),
+            ]);
+        },
     };
 }

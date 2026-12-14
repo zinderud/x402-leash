@@ -2,12 +2,13 @@
 
 ## What `x402-leash` Protects Against
 
-- **Private key exposure to untrusted agents or MCP configs:** Keys stay encrypted at rest (`scrypt` + `AES-256-GCM`) and are decrypted only inside the local proxy process memory.
-- **Runaway spending & race conditions:** Atomic `bigint` mutex reservation enforces `maxPerRequestUsdc`, `maxPerSessionUsdc`, and rolling 24-hour `maxPerDayUsdc` caps.
-- **Wrong network, asset, domain, or payee:** Deny-by-default (`allowedDomains: []`), HTTPS-only outside explicit `--allow-localhost`, SSRF private-IP checks, and `resource.url` origin checks.
-- **Redirect leakage, DNS rebinding, and browser CSRF:** `redirect: "manual"`, loopback-only `Host` header check, `Origin` / `Sec-Fetch-Site` blocking, and constant-time `X-Leash-Token` authentication.
+- **Private key exposure to untrusted agents or MCP configs:** Keys stay encrypted at rest (`scrypt` + `AES-256-GCM`), optionally unlocked via macOS Keychain (`--keychain`), and are decrypted only inside the local proxy process memory.
+- **Runaway spending, loops & race conditions:** Atomic `bigint` mutex reservation enforces global `maxPerRequestUsdc`, `maxPerSessionUsdc`, rolling 24-hour `maxPerDayUsdc`, per-domain/per-payee caps, `maxPaymentsPerMinute`, same-URL `loopDetection` (with optional auto-kill), single-instance `daemon.lock`, and bounded approval prompt timeouts (`approvalTimeoutSeconds`).
+- **Wrong network, asset, domain, or payee:** Deny-by-default (`allowedDomains: []`), HTTPS-only for public hosts, localhost/loopback blocked (including `https://localhost`) unless `allowLocalhost: true`, full IPv4/IPv6 private & transition-range SSRF blocking, and `resource.url` origin checks.
+- **Redirect leakage, DNS rebinding TOCTOU, OOM, and browser CSRF:** `redirect: "manual"`, connect-time guarded DNS lookup (`undici` `Agent` `connect.lookup`), bounded upstream response size (`maxResponseBytes`), loopback-only `Host` header check, `Origin` / `Sec-Fetch-Site` blocking, and constant-time `X-Leash-Token` authentication.
+- **Audit log integrity & CSV safety:** SHA-256 hash-chained `ledger.jsonl` verifiable via `x402-leash ledger --verify` and rotatable via `--rotate`; CSV exports neutralize spreadsheet formula injection (`=`, `+`, `-`, `@`).
 - **Lingering authorizations:** Challenges with `maxTimeoutSeconds` exceeding the policy ceiling (default `300s`) are rejected.
-- **Defense-in-depth:** Mirrors your per-request limit and asset allowlist inside `@x402/core`'s native `spendControls`.
+- **Defense-in-depth:** Mirrors your per-request limit and asset allowlist inside `@x402/core`'s native `spendControls` (re-synced on policy hot-reload).
 
 ## Explicit Limitations (Read Before Using Mainnet)
 

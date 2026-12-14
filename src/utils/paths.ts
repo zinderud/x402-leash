@@ -11,6 +11,7 @@ export interface LeashPaths {
     ledgerFile: string;
     killFile: string;
     tokenFile: string;
+    lockFile: string;
 }
 
 export function resolveLeashPaths(baseDir?: string): LeashPaths {
@@ -22,6 +23,7 @@ export function resolveLeashPaths(baseDir?: string): LeashPaths {
         ledgerFile: join(homeDir, "ledger.jsonl"),
         killFile: join(homeDir, "KILL"),
         tokenFile: join(homeDir, "session.token"),
+        lockFile: join(homeDir, "daemon.lock"),
     };
 }
 

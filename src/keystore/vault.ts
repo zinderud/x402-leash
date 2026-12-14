@@ -128,11 +128,7 @@ export function unlockKeystore(filePath: string, passphrase: string): Hex {
     });
 
     try {
-        const decipher = createDecipheriv(
-            "aes-256-gcm",
-            derivedKey,
-            Buffer.from(parsed.crypto.iv, "hex"),
-        );
+        const decipher = createDecipheriv("aes-256-gcm", derivedKey, Buffer.from(parsed.crypto.iv, "hex"));
         decipher.setAuthTag(Buffer.from(parsed.crypto.tag, "hex"));
         const plaintext = Buffer.concat([
             decipher.update(Buffer.from(parsed.crypto.ciphertext, "hex")),

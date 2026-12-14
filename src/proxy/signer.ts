@@ -7,8 +7,12 @@ import { createPublicClient, http, type Chain, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { base, baseSepolia } from "viem/chains";
 import type { PaymentRequiredLike, PaymentRequirementLike } from "../policy/engine.js";
-import { BASE_MAINNET, BASE_SEPOLIA, type LeashPolicy } from "../policy/schema.js";
+import { BASE_MAINNET, BASE_SEPOLIA, type LeashPolicy, type SupportedNetwork } from "../policy/schema.js";
 import { usdcToAtomic } from "../utils/paths.js";
+
+export interface HeadersLike {
+    get(name: string): string | null;
+}
 
 export interface SettleReceipt {
     success?: boolean;
@@ -27,15 +31,15 @@ export interface PaymentSigner {
         paymentRequired: PaymentRequiredLike & Record<string, unknown>,
         chosen: PaymentRequirementLike,
     ): Promise<Record<string, string>>;
-    decodeReceipt(headers: Headers): SettleReceipt | null;
+    decodeReceipt(headers: HeadersLike): SettleReceipt | null;
 }
 
-const KNOWN_CHAINS: Record<string, Chain> = {
+export const KNOWN_CHAINS: Record<SupportedNetwork, Chain> = {
     [BASE_MAINNET]: base,
     [BASE_SEPOLIA]: baseSepolia,
 };
 
-function resolveRpcUrl(network: string): string | undefined {
+export function resolveRpcUrl(network: string): string | undefined {
     if (network === BASE_MAINNET) return process.env.BASE_RPC_URL;
     if (network === BASE_SEPOLIA) return process.env.BASE_SEPOLIA_RPC_URL;
     return undefined;
@@ -48,7 +52,7 @@ export function createX402Signer(privateKey: Hex, policy: LeashPolicy): PaymentS
         const chain = KNOWN_CHAINS[network];
         if (!chain) {
             throw new Error(
-                `Unsupported EVM network "${network}". Supported networks in v0.1: ${Object.keys(KNOWN_CHAINS).join(", ")}`,
+                `Unsupported EVM network "${network}". Supported networks: ${Object.keys(KNOWN_CHAINS).join(", ")}`,
             );
         }
         const publicClient = createPublicClient({

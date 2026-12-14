@@ -1,20 +1,27 @@
 import { existsSync, readFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createInterface } from "node:readline";
-import { Readable } from "node:stream";
-import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import type { DenialCode, PaymentRequiredLike, PaymentReservation } from "../policy/engine.js";
 import { atomicToUsdc, resolveLeashPaths } from "../utils/paths.js";
 import {
+    awaitApprovalWithTimeout,
     buildForwardHeaders,
+    extractBlockedAddressError,
     parsePaymentRequiredHeader,
     readRequestBody,
     sendJson,
-    STRIP_RESPONSE_HEADERS,
     validateOutboundUrl,
     type LeashProxyOptions,
 } from "./http-proxy.js";
 import type { SettleReceipt } from "./signer.js";
+import {
+    readBodyLimited,
+    relayBufferedResponse,
+    ResponseTooLargeError,
+    streamResponse,
+    type UpstreamClient,
+    type UpstreamResponse,
+} from "./upstream.js";
 
 const PAYABLE_MCP_METHODS = new Set(["tools/call", "resources/read", "prompts/get"]);
 const MCP_PAYMENT_META_KEY = "x402/payment";
@@ -23,8 +30,11 @@ const MAX_CHALLENGE_TEXT_BYTES = 64 * 1024;
 const FORBIDDEN_CLI_HEADERS = new Set(["payment-signature", "x-payment", "x-leash-token", "host", "content-length"]);
 
 export interface ResolvedMcpProxyOptions extends LeashProxyOptions {
+    upstream: UpstreamClient;
     maxBodyBytes: number;
+    maxResponseBytes: number;
     upstreamTimeoutMs: number;
+    approvalTimeoutMs: number;
 }
 
 export interface McpStdioBridgeOptions {
@@ -186,26 +196,10 @@ function extractItemLabel(method: string, params: unknown): string {
     return method;
 }
 
-function relayBufferedResponse(
-    status: number,
-    upstreamHeaders: Headers,
-    bodyBuf: Buffer,
-    res: ServerResponse,
-): void {
-    const headers: Record<string, string> = {};
-    upstreamHeaders.forEach((value, key) => {
-        if (STRIP_RESPONSE_HEADERS.has(key.toLowerCase())) return;
-        headers[key] = value;
-    });
-    headers["content-length"] = String(bodyBuf.length);
-    res.writeHead(status, headers);
-    res.end(bodyBuf);
-}
-
 /** Engellenen ödemeyi MCP oturumunu koparmadan istemciye/LLM'e temiz biçimde bildirir. */
 function sendMcpBlockedRpc(
     res: ServerResponse,
-    upstreamHeaders: Headers,
+    upstreamHeaders: UpstreamResponse["headers"],
     id: unknown,
     method: string,
     code: string,
@@ -215,32 +209,32 @@ function sendMcpBlockedRpc(
     const payload =
         method === "tools/call"
             ? {
-                jsonrpc: "2.0",
-                id,
-                result: {
-                    isError: true,
-                    content: [
-                        {
-                            type: "text",
-                            text: `Payment blocked by x402-leash [${code}]: ${reason}`,
-                        },
-                    ],
-                    structuredContent: {
-                        blockedBy: "x402-leash",
-                        code,
-                        reason,
-                    },
-                },
-            }
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                      isError: true,
+                      content: [
+                          {
+                              type: "text",
+                              text: `Payment blocked by x402-leash [${code}]: ${reason}`,
+                          },
+                      ],
+                      structuredContent: {
+                          blockedBy: "x402-leash",
+                          code,
+                          reason,
+                      },
+                  },
+              }
             : {
-                jsonrpc: "2.0",
-                id,
-                error: {
-                    code: -32003,
-                    message: `Payment blocked by x402-leash [${code}]: ${reason}`,
-                    data: { blockedBy: "x402-leash", code, reason },
-                },
-            };
+                  jsonrpc: "2.0",
+                  id,
+                  error: {
+                      code: -32003,
+                      message: `Payment blocked by x402-leash [${code}]: ${reason}`,
+                      data: { blockedBy: "x402-leash", code, reason },
+                  },
+              };
 
     const body = JSON.stringify(payload);
     const headers: Record<string, string> = {
@@ -260,14 +254,13 @@ async function authorizePayment(
     options: ResolvedMcpProxyOptions,
 ): Promise<
     | { ok: true; reservation: PaymentReservation; amountUsdc: string }
-    | { ok: false; code: DenialCode | "APPROVAL_REQUIRED" | "REJECTED_BY_USER"; reason: string }
+    | {
+          ok: false;
+          code: DenialCode | "APPROVAL_REQUIRED" | "APPROVAL_TIMEOUT" | "REJECTED_BY_USER";
+          reason: string;
+      }
 > {
-    const decision = await options.engine.evaluateAndReserve(
-        policyTargetUrl,
-        paymentRequired,
-        Date.now(),
-        true,
-    );
+    const decision = await options.engine.evaluateAndReserve(policyTargetUrl, paymentRequired, Date.now(), true);
     if (!decision.allowed) {
         options.onEvent?.({
             type: "denied",
@@ -289,20 +282,27 @@ async function authorizePayment(
             return { ok: false, code: "APPROVAL_REQUIRED", reason };
         }
 
-        const approved = await options.onApproval({
-            targetUrl: policyTargetUrl,
-            hostname: reservation.hostname,
-            amountUsdc,
-            payTo: reservation.requirement.payTo,
-            network: reservation.requirement.network,
-            resourceLabel,
-        });
+        const outcome = await awaitApprovalWithTimeout(
+            options.onApproval,
+            {
+                targetUrl: policyTargetUrl,
+                hostname: reservation.hostname,
+                amountUsdc,
+                payTo: reservation.requirement.payTo,
+                network: reservation.requirement.network,
+                resourceLabel,
+            },
+            options.approvalTimeoutMs,
+        );
 
-        if (!approved) {
-            const reason = "Rejected by operator approval prompt";
+        if (outcome !== "approved") {
+            const isTimeout = outcome === "timeout";
+            const reason = isTimeout
+                ? `Operator approval timed out after ${Math.ceil(options.approvalTimeoutMs / 1000)}s`
+                : "Rejected by operator approval prompt";
             await reservation.release(reason);
             options.onEvent?.({ type: "aborted", targetUrl: policyTargetUrl, amountUsdc, reason });
-            return { ok: false, code: "REJECTED_BY_USER", reason };
+            return { ok: false, code: isTimeout ? "APPROVAL_TIMEOUT" : "REJECTED_BY_USER", reason };
         }
     }
 
@@ -334,6 +334,7 @@ export async function handleMcpHttpRequest(
         return;
     }
 
+    check.url.hash = "";
     const normalizedUrl = check.url.toString();
     const method = (req.method ?? "POST").toUpperCase();
 
@@ -343,9 +344,9 @@ export async function handleMcpHttpRequest(
         req.once("close", onClose);
         const signal = method === "GET" ? controller.signal : AbortSignal.timeout(options.upstreamTimeoutMs);
 
-        let upstream: Response;
+        let upstreamRes: UpstreamResponse;
         try {
-            upstream = await fetch(normalizedUrl, {
+            upstreamRes = await options.upstream.fetch(normalizedUrl, {
                 method,
                 headers: buildForwardHeaders(req.headers),
                 redirect: "manual",
@@ -353,6 +354,17 @@ export async function handleMcpHttpRequest(
             });
         } catch (err) {
             req.off("close", onClose);
+            const blocked = extractBlockedAddressError(err);
+            if (blocked) {
+                options.onEvent?.({
+                    type: "denied",
+                    targetUrl: normalizedUrl,
+                    code: "PROXY_BLOCKED",
+                    reason: blocked.message,
+                });
+                sendJson(res, 403, { error: "x402_proxy_blocked", reason: blocked.message });
+                return;
+            }
             if (!res.headersSent) {
                 sendJson(res, 502, {
                     error: "upstream_fetch_failed",
@@ -362,28 +374,21 @@ export async function handleMcpHttpRequest(
             return;
         }
 
-        const contentType = (upstream.headers.get("content-type") ?? "").toLowerCase();
-        if (method === "GET" && upstream.ok && contentType.includes("text/event-stream") && upstream.body) {
-            const headers: Record<string, string> = {};
-            upstream.headers.forEach((value, key) => {
-                if (STRIP_RESPONSE_HEADERS.has(key.toLowerCase())) return;
-                headers[key] = value;
-            });
-            headers["cache-control"] = "no-cache";
-            res.writeHead(upstream.status, headers);
-
-            const nodeStream = Readable.fromWeb(upstream.body as unknown as WebReadableStream);
-            req.once("close", () => nodeStream.destroy());
-            nodeStream.on("error", () => {
-                if (!res.writableEnded) res.end();
-            });
-            nodeStream.pipe(res);
-            return;
+        try {
+            await streamResponse(upstreamRes, res, options.maxResponseBytes);
+        } catch (err) {
+            if (err instanceof ResponseTooLargeError && !res.headersSent) {
+                sendJson(res, 502, {
+                    error: "upstream_response_too_large",
+                    maxResponseBytes: err.maxBytes,
+                    reason: err.message,
+                });
+            } else {
+                throw err;
+            }
+        } finally {
+            req.off("close", onClose);
         }
-
-        req.off("close", onClose);
-        const buf = Buffer.from(await upstream.arrayBuffer());
-        relayBufferedResponse(upstream.status, upstream.headers, buf, res);
         return;
     }
 
@@ -415,12 +420,12 @@ export async function handleMcpHttpRequest(
     const initialBodyBytes = cleanedRpc
         ? new Uint8Array(Buffer.from(JSON.stringify(cleanedRpc), "utf8"))
         : body
-            ? new Uint8Array(body)
-            : undefined;
+          ? new Uint8Array(body)
+          : undefined;
 
-    let initialRes: Response;
+    let initialRes: UpstreamResponse;
     try {
-        initialRes = await fetch(normalizedUrl, {
+        initialRes = await options.upstream.fetch(normalizedUrl, {
             method: "POST",
             headers: buildForwardHeaders(req.headers, cleanedRpc ? { "content-type": "application/json" } : undefined),
             body: initialBodyBytes,
@@ -428,6 +433,17 @@ export async function handleMcpHttpRequest(
             signal: AbortSignal.timeout(options.upstreamTimeoutMs),
         });
     } catch (err) {
+        const blocked = extractBlockedAddressError(err);
+        if (blocked) {
+            options.onEvent?.({
+                type: "denied",
+                targetUrl: normalizedUrl,
+                code: "PROXY_BLOCKED",
+                reason: blocked.message,
+            });
+            sendJson(res, 403, { error: "x402_proxy_blocked", reason: blocked.message });
+            return;
+        }
         sendJson(res, 502, {
             error: "upstream_fetch_failed",
             reason: err instanceof Error ? err.message : "Network error",
@@ -435,7 +451,21 @@ export async function handleMcpHttpRequest(
         return;
     }
 
-    const initialBuf = Buffer.from(await initialRes.arrayBuffer());
+    let initialBuf: Buffer;
+    try {
+        initialBuf = await readBodyLimited(initialRes, options.maxResponseBytes);
+    } catch (err) {
+        if (err instanceof ResponseTooLargeError) {
+            sendJson(res, 502, {
+                error: "upstream_response_too_large",
+                maxResponseBytes: err.maxBytes,
+                reason: err.message,
+            });
+            return;
+        }
+        throw err;
+    }
+
     const initialContentType = (initialRes.headers.get("content-type") ?? "").toLowerCase();
 
     // Keşif çağrıları (initialize, tools/list vb.) veya batch istekler asla otomatik ödenmez
@@ -474,9 +504,9 @@ export async function handleMcpHttpRequest(
             return;
         }
 
-        let paidRes: Response;
+        let paidRes: UpstreamResponse;
         try {
-            paidRes = await fetch(normalizedUrl, {
+            paidRes = await options.upstream.fetch(normalizedUrl, {
                 method: "POST",
                 headers: buildForwardHeaders(req.headers, { "content-type": "application/json", ...paymentHeaders }),
                 body: initialBodyBytes,
@@ -484,8 +514,21 @@ export async function handleMcpHttpRequest(
                 signal: AbortSignal.timeout(options.upstreamTimeoutMs),
             });
         } catch (err) {
-            const reason = `MCP HTTP retry failed after transmitting signature: ${err instanceof Error ? err.message : "network error"
-                }`;
+            const blocked = extractBlockedAddressError(err);
+            if (blocked) {
+                await reservation.release(blocked.message);
+                options.onEvent?.({
+                    type: "denied",
+                    targetUrl: policyTargetUrl,
+                    code: "PROXY_BLOCKED",
+                    reason: blocked.message,
+                });
+                sendMcpBlockedRpc(res, initialRes.headers, rpcId, rpcMethod, "PROXY_BLOCKED", blocked.message);
+                return;
+            }
+            const reason = `MCP HTTP retry failed after transmitting signature: ${
+                err instanceof Error ? err.message : "network error"
+            }`;
             await reservation.commit("signed_unconfirmed", undefined, reason);
             options.onEvent?.({
                 type: "unconfirmed",
@@ -499,7 +542,29 @@ export async function handleMcpHttpRequest(
         }
 
         const receipt = options.signer.decodeReceipt(paidRes.headers);
-        const paidBuf = Buffer.from(await paidRes.arrayBuffer());
+        let paidBuf: Buffer;
+        try {
+            paidBuf = await readBodyLimited(paidRes, options.maxResponseBytes);
+        } catch (err) {
+            if (err instanceof ResponseTooLargeError) {
+                const reason = `Upstream MCP response exceeded ${err.maxBytes} bytes after receiving signed payment`;
+                await reservation.commit("signed_unconfirmed", receipt?.transaction, reason);
+                options.onEvent?.({
+                    type: "unconfirmed",
+                    targetUrl: policyTargetUrl,
+                    amountUsdc,
+                    payTo: reservation.requirement.payTo,
+                    reason,
+                });
+                sendJson(res, 502, {
+                    error: "upstream_response_too_large",
+                    maxResponseBytes: err.maxBytes,
+                    reason,
+                });
+                return;
+            }
+            throw err;
+        }
 
         if (paidRes.ok) {
             await reservation.commit("settled", receipt?.transaction);
@@ -569,9 +634,9 @@ export async function handleMcpHttpRequest(
         extraHeaders["mcp-session-id"] = retrySessionId;
     }
 
-    let paidRes: Response;
+    let paidRes: UpstreamResponse;
     try {
-        paidRes = await fetch(normalizedUrl, {
+        paidRes = await options.upstream.fetch(normalizedUrl, {
             method: "POST",
             headers: buildForwardHeaders(req.headers, extraHeaders),
             body: new Uint8Array(retryRpcBody),
@@ -579,8 +644,21 @@ export async function handleMcpHttpRequest(
             signal: AbortSignal.timeout(options.upstreamTimeoutMs),
         });
     } catch (err) {
-        const reason = `MCP retry failed after transmitting _meta["x402/payment"]: ${err instanceof Error ? err.message : "network error"
-            }`;
+        const blocked = extractBlockedAddressError(err);
+        if (blocked) {
+            await reservation.release(blocked.message);
+            options.onEvent?.({
+                type: "denied",
+                targetUrl: policyTargetUrl,
+                code: "PROXY_BLOCKED",
+                reason: blocked.message,
+            });
+            sendMcpBlockedRpc(res, initialRes.headers, rpcId, rpcMethod, "PROXY_BLOCKED", blocked.message);
+            return;
+        }
+        const reason = `MCP retry failed after transmitting _meta["x402/payment"]: ${
+            err instanceof Error ? err.message : "network error"
+        }`;
         await reservation.commit("signed_unconfirmed", undefined, reason);
         options.onEvent?.({
             type: "unconfirmed",
@@ -593,7 +671,30 @@ export async function handleMcpHttpRequest(
         return;
     }
 
-    const paidBuf = Buffer.from(await paidRes.arrayBuffer());
+    let paidBuf: Buffer;
+    try {
+        paidBuf = await readBodyLimited(paidRes, options.maxResponseBytes);
+    } catch (err) {
+        if (err instanceof ResponseTooLargeError) {
+            const reason = `Upstream MCP response exceeded ${err.maxBytes} bytes after transmitting payment`;
+            await reservation.commit("signed_unconfirmed", undefined, reason);
+            options.onEvent?.({
+                type: "unconfirmed",
+                targetUrl: policyTargetUrl,
+                amountUsdc,
+                payTo: reservation.requirement.payTo,
+                reason,
+            });
+            sendJson(res, 502, {
+                error: "upstream_response_too_large",
+                maxResponseBytes: err.maxBytes,
+                reason,
+            });
+            return;
+        }
+        throw err;
+    }
+
     const paidContentType = (paidRes.headers.get("content-type") ?? "").toLowerCase();
     const paidRpc = paidRes.ok ? parseRpcFromBufferedHttp(paidContentType, paidBuf, rpcId) : null;
     const receipt = paidRpc ? extractMcpReceipt(paidRpc) : null;
@@ -706,12 +807,16 @@ export async function runMcpStdioBridge(options: McpStdioBridgeOptions): Promise
         const msgObj = isRecord(msg) ? msg : null;
         const hasId = msgObj !== null && "id" in msgObj && msgObj.id !== undefined;
 
-        if (msgObj?.method === "initialize" && isRecord(msgObj.params) && typeof msgObj.params.protocolVersion === "string") {
+        if (
+            msgObj?.method === "initialize" &&
+            isRecord(msgObj.params) &&
+            typeof msgObj.params.protocolVersion === "string"
+        ) {
             protocolVersion = msgObj.params.protocolVersion;
         }
 
         const headers: Record<string, string> = {
-            ...(options.extraHeaders ?? {}),
+            ...options.extraHeaders,
             "content-type": "application/json",
             accept: "application/json, text/event-stream",
         };
@@ -794,7 +899,7 @@ export async function runMcpStdioBridge(options: McpStdioBridgeOptions): Promise
             await fetch(endpoint, {
                 method: "DELETE",
                 headers: {
-                    ...(options.extraHeaders ?? {}),
+                    ...options.extraHeaders,
                     ...(token ? { "x-leash-token": token } : {}),
                     "mcp-session-id": sessionId,
                 },

@@ -9,7 +9,10 @@ import { BASE_MAINNET, BASE_SEPOLIA, DEFAULT_ALLOWED_ASSETS, PolicySchema } from
 const PAYEE = "0x1111111111111111111111111111111111111111";
 const SEPOLIA_USDC = DEFAULT_ALLOWED_ASSETS[BASE_SEPOLIA]![0]!;
 
-function makeChallenge(amount: string, overrides: Partial<PaymentRequiredLike["accepts"][0]> = {}): PaymentRequiredLike {
+function makeChallenge(
+    amount: string,
+    overrides: Partial<PaymentRequiredLike["accepts"][0]> = {},
+): PaymentRequiredLike {
     return {
         x402Version: 2,
         accepts: [
