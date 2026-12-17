@@ -1,5 +1,10 @@
 # x402-leash
 
+[![npm version](https://img.shields.io/npm/v/x402-leash.svg)](https://www.npmjs.com/package/x402-leash)
+[![CI](https://github.com/zinderud/x402-leash/actions/workflows/ci.yml/badge.svg)](https://github.com/zinderud/x402-leash/actions/workflows/ci.yml)
+[![Node.js >= 20](https://img.shields.io/node/v/x402-leash.svg)](https://nodejs.org)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+
 Process-isolated local CLI proxy and MCP bridge with fail-closed spending caps, domain/payee allowlists, interactive approval prompts, and an instant kill-switch for **x402 v2** AI agent payments.
 
 Stop pasting `WALLET_PRIVATE_KEY` into agent frameworks or third-party MCP configs.
