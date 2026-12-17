@@ -8,7 +8,7 @@
     "node": ">=20.0.0"
   },
   "bin": {
-    "x402-leash": "./dist/cli.js"
+    "x402-leash": "dist/cli.js"
   },
   "files": [
     "dist",
@@ -37,7 +37,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/zinderud/x402-leash.git"
+    "url": "git+https://github.com/zinderud/x402-leash.git"
   },
   "homepage": "https://github.com/zinderud/x402-leash#readme",
   "bugs": {
